@@ -104,8 +104,7 @@ export function renderSquadSelectView(opts: SquadSelectViewOptions): void {
 
   // Perde Seçici
   const actBar = document.createElement('div');
-  actBar.className = 'tfc-btn-group';
-  actBar.style.justifyContent = 'center';
+  actBar.className = 'tfc-btn-group sucs-act-tabs';
   for (const actNum of [1, 2, 3] as const) {
     actBar.appendChild(
       opts.bindButton(

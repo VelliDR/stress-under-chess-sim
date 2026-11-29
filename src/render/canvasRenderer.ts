@@ -1,6 +1,6 @@
 import { coordEquals } from '../engine/board';
 import { LegalAbility } from '../engine/traits';
-import { AbilityId, Coord, LegalMove, Piece, VisibleState } from '../engine/types';
+import { AbilityId, Coord, LegalMove, LegalMoveMeta, Piece, VisibleState } from '../engine/types';
 import { FxRenderSnapshot } from './fxQueue';
 import { computeAmbientPieceVisual, interpolateHexColor } from './juiceEngine';
 import { tilePixelHash } from './pixelArt';
@@ -48,6 +48,8 @@ export interface BoardSafeInsets {
   readonly right?: number;
   readonly bottom?: number;
   readonly left?: number;
+  /** Enables 4px tile sub-steps below 64px on compact portrait/mobile screens. */
+  readonly compactSubSteps?: boolean;
 }
 
 export interface BoardLayout {
@@ -67,13 +69,68 @@ export interface IntentArrow {
   isAttack: boolean;
 }
 
+export interface RenderArrowPreview {
+  readonly from: Coord;
+  readonly path: readonly Coord[];
+  readonly flaming: boolean;
+}
+
+export interface RenderConsequencePreview {
+  readonly kind: 'MOVE' | 'PUSH' | 'BREAK_WALL';
+  readonly targetCoord: Coord;
+  readonly severity: 'danger' | 'warn' | 'tactical' | 'normal';
+  readonly slidePath?: readonly Coord[];
+  readonly finalPos?: Coord | null;
+  readonly pushPath?: readonly Coord[];
+  readonly pushFellInPit?: boolean;
+  readonly plateArrowPaths: readonly RenderArrowPreview[];
+  readonly gasChainTiles: readonly Coord[];
+  readonly explosiveBlastTiles: readonly Coord[];
+  readonly disobeyed: boolean;
+  readonly isDrifted: boolean;
+  readonly lethalWarning?: LegalMoveMeta['lethalWarning'];
+}
+
+export interface RenderEnemyInspection {
+  readonly pieceId: string;
+  readonly origin: Coord;
+  readonly attackCoords: readonly Coord[];
+  readonly auraTiles: readonly Coord[];
+  readonly visionRadius: number;
+}
+
+export interface RenderTrapInspection {
+  readonly origin: Coord;
+  readonly arrowPaths: readonly RenderArrowPreview[];
+  readonly gasChainTiles: readonly Coord[];
+}
+
+export interface RenderMoralLinks {
+  readonly protected: boolean;
+  readonly protectors: readonly Coord[];
+}
+
+export interface RenderDragVisual {
+  readonly piece: Piece;
+  readonly localX: number;
+  readonly localY: number;
+  readonly isTouch: boolean;
+}
+
 export interface CanvasRenderOptions {
   selectedCoord: Coord | null;
   inspectedCoord: Coord | null;
   hoveredCoord: Coord | null;
   legalMoves: readonly LegalMove[];
+  legalMovesMeta?: readonly LegalMoveMeta[];
   legalAbilities: readonly LegalAbility[];
   activeAbility: AbilityId | null;
+  pendingAction?: RenderConsequencePreview | null;
+  hoverConsequence?: RenderConsequencePreview | null;
+  enemyInspection?: RenderEnemyInspection | null;
+  trapInspection?: RenderTrapInspection | null;
+  moralLinks?: RenderMoralLinks | null;
+  dragVisual?: RenderDragVisual | null;
   intentArrows?: readonly IntentArrow[];
   showIntentArrows?: boolean;
   /** Highlighted walkable rows during SKIRMISH_DEPLOY secret placement. */
@@ -108,6 +165,9 @@ export interface PointerHandlers {
   onTileTap: (coord: Coord) => void;
   onTileHover: (coord: Coord | null) => void;
   onPointerActivity?: () => void;
+  onDragStart?: (coord: Coord, localX: number, localY: number, pointerType: string) => boolean;
+  onDragMove?: (localX: number, localY: number, hoverCoord: Coord | null, pointerType: string) => void;
+  onDragEnd?: (startCoord: Coord, dropCoord: Coord | null, pointerType: string) => void;
 }
 
 /**
@@ -128,8 +188,9 @@ export function computeBoardLayout(
   const safeCols = Math.max(1, boardWidth);
   const safeRows = Math.max(1, boardHeight);
   const safeDpr = Math.max(1, dpr);
-  const labelMargin = safeW < 380 ? 18 : 24;
-  const padding = 8;
+  const compactSubSteps = safeInsets?.compactSubSteps === true;
+  const labelMargin = safeW < 480 ? 16 : 24;
+  const padding = compactSubSteps && safeW < 640 ? 4 : 8;
   const insetTop = Math.max(0, safeInsets?.top ?? 0);
   const insetRight = Math.max(0, safeInsets?.right ?? 0);
   const insetBottom = Math.max(0, safeInsets?.bottom ?? 0);
@@ -141,11 +202,14 @@ export function computeBoardLayout(
 
   // 24x24 Taş + 32x32 Kare Hibriti: Fiziksel piksellerde sıfır mixel için 32'nin tam katı.
   // 2x veya 4x HiDPI ekranlarda 16 CSS px adımı fiziksel olarak 32/64 px'e karşılık gelir (sıfır mixel!).
-  const tileStep = safeDpr === 2 || safeDpr === 4 ? TILE_PX / 2 : TILE_PX;
+  // Dar dikey telefonlarda (compactSubSteps && rawTile < 64) 4px adımı 24x24 (3/4) taş oranını tam sayı tutarken tahtayı büyütür.
+  const desktopStep = safeDpr === 2 || safeDpr === 4 ? TILE_PX / 2 : TILE_PX;
   const tileSize =
-    rawTile >= TILE_PX
-      ? Math.max(TILE_PX, Math.floor(rawTile / tileStep) * tileStep)
-      : Math.max(16, rawTile);
+    compactSubSteps && rawTile < TILE_PX * 2
+      ? Math.max(24, Math.floor(rawTile / 4) * 4)
+      : rawTile >= TILE_PX
+        ? Math.max(TILE_PX, Math.floor(rawTile / desktopStep) * desktopStep)
+        : Math.max(16, rawTile);
 
   const totalBoardW = tileSize * safeCols;
   const totalBoardH = tileSize * safeRows;
@@ -219,11 +283,15 @@ export class CanvasRenderer {
   private handlers: PointerHandlers | null = null;
   private activePointerId: number | null = null;
   private lastHoverCoord: Coord | null = null;
+  private pointerDownLocal: { x: number; y: number } | null = null;
+  private pointerDownCoord: Coord | null = null;
+  private isDraggingPiece = false;
 
   private readonly handlePointerDown: (e: PointerEvent) => void;
   private readonly handlePointerMove: (e: PointerEvent) => void;
   private readonly handlePointerUp: (e: PointerEvent) => void;
-  private readonly handlePointerLeave: (e: PointerEvent) => void;
+  private readonly handlePointerCancel: (e: PointerEvent) => void;
+  private readonly handlePointerLeave: () => void;
 
   public constructor(
     canvas: HTMLCanvasElement,
@@ -253,26 +321,102 @@ export class CanvasRenderer {
       if (e.button !== 0 && e.pointerType === 'mouse') return;
       this.handlers?.onPointerActivity?.();
       this.activePointerId = e.pointerId;
-      const coord = this.eventToTile(e);
+      const rect = this.canvas.getBoundingClientRect();
+      const localX = e.clientX - rect.left;
+      const localY = e.clientY - rect.top;
+      const coord = localPointToTile(
+        this.layout,
+        localX,
+        localY,
+        this.boardWidth,
+        this.boardHeight,
+        this.flipBoard,
+      );
+      this.pointerDownLocal = { x: localX, y: localY };
+      this.pointerDownCoord = coord;
+      this.isDraggingPiece = false;
       this.emitHoverIfChanged(coord);
     };
 
     this.handlePointerMove = (e: PointerEvent): void => {
-      const coord = this.eventToTile(e);
+      const rect = this.canvas.getBoundingClientRect();
+      const localX = e.clientX - rect.left;
+      const localY = e.clientY - rect.top;
+      const coord = localPointToTile(
+        this.layout,
+        localX,
+        localY,
+        this.boardWidth,
+        this.boardHeight,
+        this.flipBoard,
+      );
+      if (
+        this.activePointerId === e.pointerId &&
+        this.pointerDownLocal !== null &&
+        this.pointerDownCoord !== null
+      ) {
+        if (!this.isDraggingPiece) {
+          const dist = Math.hypot(
+            localX - this.pointerDownLocal.x,
+            localY - this.pointerDownLocal.y,
+          );
+          if (dist >= 10) {
+            const started =
+              this.handlers?.onDragStart?.(
+                this.pointerDownCoord,
+                localX,
+                localY,
+                e.pointerType || 'mouse',
+              ) === true;
+            if (started) {
+              this.isDraggingPiece = true;
+            }
+          }
+        }
+        if (this.isDraggingPiece) {
+          this.handlers?.onDragMove?.(localX, localY, coord, e.pointerType || 'mouse');
+        }
+      }
       this.emitHoverIfChanged(coord);
     };
 
     this.handlePointerUp = (e: PointerEvent): void => {
       if (this.activePointerId !== null && e.pointerId !== this.activePointerId) return;
+      const wasDragging = this.isDraggingPiece;
+      const startCoord = this.pointerDownCoord;
       this.activePointerId = null;
+      this.pointerDownLocal = null;
+      this.pointerDownCoord = null;
+      this.isDraggingPiece = false;
       const coord = this.eventToTile(e);
+      if (wasDragging && startCoord !== null) {
+        this.handlers?.onDragEnd?.(startCoord, coord, e.pointerType || 'mouse');
+        return;
+      }
       if (coord !== null) {
         this.handlers?.onTileTap(coord);
       }
     };
 
-    this.handlePointerLeave = (): void => {
+    this.handlePointerCancel = (e: PointerEvent): void => {
+      const wasDragging = this.isDraggingPiece;
+      const startCoord = this.pointerDownCoord;
       this.activePointerId = null;
+      this.pointerDownLocal = null;
+      this.pointerDownCoord = null;
+      this.isDraggingPiece = false;
+      if (wasDragging && startCoord !== null) {
+        this.handlers?.onDragEnd?.(startCoord, null, e.pointerType || 'touch');
+      }
+      this.emitHoverIfChanged(null);
+    };
+
+    this.handlePointerLeave = (): void => {
+      if (!this.isDraggingPiece) {
+        this.activePointerId = null;
+        this.pointerDownLocal = null;
+        this.pointerDownCoord = null;
+      }
       this.emitHoverIfChanged(null);
     };
   }
@@ -284,7 +428,7 @@ export class CanvasRenderer {
     this.canvas.addEventListener('pointerdown', this.handlePointerDown);
     this.canvas.addEventListener('pointermove', this.handlePointerMove);
     this.canvas.addEventListener('pointerup', this.handlePointerUp);
-    this.canvas.addEventListener('pointercancel', this.handlePointerLeave);
+    this.canvas.addEventListener('pointercancel', this.handlePointerCancel);
     this.canvas.addEventListener('pointerleave', this.handlePointerLeave);
   }
 
@@ -292,7 +436,7 @@ export class CanvasRenderer {
     this.canvas.removeEventListener('pointerdown', this.handlePointerDown);
     this.canvas.removeEventListener('pointermove', this.handlePointerMove);
     this.canvas.removeEventListener('pointerup', this.handlePointerUp);
-    this.canvas.removeEventListener('pointercancel', this.handlePointerLeave);
+    this.canvas.removeEventListener('pointercancel', this.handlePointerCancel);
     this.canvas.removeEventListener('pointerleave', this.handlePointerLeave);
     this.handlers = null;
   }
@@ -680,6 +824,11 @@ export class CanvasRenderer {
         options.selectedCoord !== null && coordEquals(piece.pos, options.selectedCoord);
       const isHovered =
         options.hoveredCoord !== null && coordEquals(piece.pos, options.hoveredCoord);
+      const isBeingDragged =
+        options.dragVisual !== undefined &&
+        options.dragVisual !== null &&
+        options.dragVisual.piece.id === piece.id;
+      const effectiveAlpha = (override?.alpha ?? 1) * (isBeingDragged ? 0.35 : 1);
       const isBonusDash = state.bonusMovePieceId === piece.id;
       const underThreat = threatSet.has(`${piece.pos.x},${piece.pos.y}`);
       const standingTile = state.tiles[piece.pos.y]?.[piece.pos.x];
@@ -696,7 +845,7 @@ export class CanvasRenderer {
           tileSize,
           scaleX: override?.scaleX ?? override?.scale ?? 1,
           scaleY: override?.scaleY ?? override?.scale ?? 1,
-          alpha: override?.alpha ?? 1,
+          alpha: effectiveAlpha,
           rotation: override?.rotation ?? 0,
           flashAlpha: override?.flashAlpha ?? 0,
           auraBoostAlpha: override?.auraBoostAlpha ?? 0,
@@ -716,7 +865,7 @@ export class CanvasRenderer {
           y: py,
           size: tileSize,
           scale: override?.scale ?? 1,
-          alpha: override?.alpha ?? 1,
+          alpha: effectiveAlpha,
           rotation: override?.rotation ?? 0,
           flashAlpha: override?.flashAlpha ?? 0,
           isSelected,
@@ -778,18 +927,56 @@ export class CanvasRenderer {
         const vy = flip ? state.height - 1 - gy : gy;
         const px = offsetX + vx * tileSize;
         const py = offsetY + vy * tileSize;
+        const isBeingDragged =
+          options.dragVisual !== undefined &&
+          options.dragVisual !== null &&
+          options.dragVisual.piece.id === piece.id;
         this.drawPieceUiFromCache(ctx, cache, piece, {
           px,
           py,
           tileSize,
           scaleX: override?.scaleX ?? override?.scale ?? 1,
           scaleY: override?.scaleY ?? override?.scale ?? 1,
-          alpha: override?.alpha ?? 1,
+          alpha: (override?.alpha ?? 1) * (isBeingDragged ? 0.35 : 1),
           rotation: override?.rotation ?? 0,
           showAggroBadge: showAggro,
           timeMs,
           theme,
         });
+      }
+    }
+
+    // Şah Tehdit Altında! Kızıl nabız çerçevesi + 'ŞAH!' rozeti (0 ek fillRect!)
+    if (threatSet.size > 0) {
+      for (let i = 0; i < state.pieces.length; i++) {
+        const piece = state.pieces[i]!;
+        if (piece.type !== 'KING' || piece.side !== 'PLAYER') continue;
+        if (!threatSet.has(`${piece.pos.x},${piece.pos.y}`)) continue;
+        const vp = mapBoardCoord(piece.pos, state.width, state.height, flip);
+        const px = offsetX + vp.x * tileSize;
+        const py = offsetY + vp.y * tileSize;
+        const blink = options.calmScreen ? 1 : 0.65 + 0.35 * Math.sin(timeMs * 0.014);
+        ctx.save();
+        ctx.strokeStyle = `rgba(239, 68, 68, ${blink})`;
+        ctx.lineWidth = Math.max(2.5, tileSize * 0.06);
+        ctx.strokeRect(px + 1.5, py + 1.5, tileSize - 3, tileSize - 3);
+        const pillW = Math.max(26, Math.round(tileSize * 0.68));
+        const pillH = Math.max(12, Math.round(tileSize * 0.25));
+        const pillX = Math.round(px + (tileSize - pillW) * 0.5);
+        const pillY = Math.max(offsetY - pillH * 0.5, Math.round(py - pillH * 0.42));
+        ctx.fillStyle = '#991b1b';
+        ctx.beginPath();
+        ctx.rect(pillX, pillY, pillW, pillH);
+        ctx.fill();
+        ctx.strokeStyle = '#fca5a5';
+        ctx.lineWidth = 1.2;
+        ctx.strokeRect(pillX, pillY, pillW, pillH);
+        ctx.fillStyle = '#ffffff';
+        ctx.font = `700 ${Math.max(8, Math.round(pillH * 0.72))}px 'Pixelify Sans', 'Courier New', monospace`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('ŞAH!', pillX + pillW * 0.5, pillY + pillH * 0.54);
+        ctx.restore();
       }
     }
 
@@ -1015,9 +1202,70 @@ export class CanvasRenderer {
       }
     }
 
+    // Sürüklenen taşın havada yüzen sprite görseli (mobilde parmak üstünde görünür ofsetle)
+    if (options.dragVisual !== undefined && options.dragVisual !== null) {
+      this.drawDragVisual(ctx, cache, options.dragVisual, tileSize, timeMs, theme);
+    }
+
     // Faz 4 Sinematik Balonlar & Büyükusta-OS CRT Bandı Kancası
     options.postRenderOverlay?.(ctx, this.layout, state, timeMs, flip);
 
+    ctx.restore();
+  }
+
+  private drawDragVisual(
+    ctx: CanvasRenderingContext2D,
+    cache: SpriteCache | null,
+    drag: RenderDragVisual,
+    tileSize: number,
+    timeMs: number,
+    theme: RenderTheme,
+  ): void {
+    const liftY = drag.isTouch ? tileSize * 0.54 : 6;
+    const drawScale = 1.14;
+    const drawSize = Math.round(tileSize * drawScale);
+    const dx = Math.round(drag.localX - drawSize * 0.5);
+    const dy = Math.round(drag.localY - liftY - drawSize * 0.5);
+
+    ctx.save();
+    // Yerdeki yumuşak gölge (fillRect yerine beginPath + ellipse/rect)
+    ctx.fillStyle = 'rgba(2, 6, 16, 0.42)';
+    ctx.beginPath();
+    ctx.rect(
+      Math.round(drag.localX - tileSize * 0.28),
+      Math.round(drag.localY + tileSize * 0.14),
+      Math.round(tileSize * 0.56),
+      Math.max(4, Math.round(tileSize * 0.16)),
+    );
+    ctx.fill();
+
+    if (cache !== null && typeof ctx.drawImage === 'function') {
+      const pieceSurf = cache.getPieceSprite({
+        type: drag.piece.type,
+        side: drag.piece.side,
+        isBoss: drag.piece.isBoss === true,
+        ...(drag.piece.type === 'CHIMERA'
+          ? {
+              slot1Type: drag.piece.absorbedForms?.[0]?.sourceType,
+              slot2Type: drag.piece.absorbedForms?.[1]?.sourceType,
+            }
+          : {}),
+      });
+      ctx.globalAlpha = 0.96;
+      drawCachedPieceInTile(ctx, pieceSurf, dx, dy, drawSize, 0, 0);
+    } else {
+      drawPieceSprite(ctx, drag.piece, {
+        x: Math.round(drag.localX - tileSize * 0.5),
+        y: Math.round(drag.localY - liftY - tileSize * 0.5),
+        size: tileSize,
+        scale: drawScale,
+        alpha: 0.96,
+        rotation: 0,
+        showAggroBadge: false,
+        timeMs,
+        theme,
+      });
+    }
     ctx.restore();
   }
 
@@ -1798,16 +2046,18 @@ export class CanvasRenderer {
     ctx.textBaseline = 'middle';
 
     const boardPixelH = height * tileSize;
+    const fileLabelDy = tileSize < 48 ? 11 : 14;
+    const rankLabelDx = tileSize < 48 ? 10 : 13;
     for (let x = 0; x < width; x++) {
       const canonicalX = flip ? width - 1 - x : x;
       const label = String.fromCharCode(65 + canonicalX);
-      ctx.fillText(label, offsetX + (x + 0.5) * tileSize, offsetY + boardPixelH + 14);
+      ctx.fillText(label, offsetX + (x + 0.5) * tileSize, offsetY + boardPixelH + fileLabelDy);
     }
 
     for (let y = 0; y < height; y++) {
       const canonicalY = flip ? height - 1 - y : y;
       const rank = String(height - canonicalY);
-      ctx.fillText(rank, offsetX - 13, offsetY + (y + 0.5) * tileSize);
+      ctx.fillText(rank, offsetX - rankLabelDx, offsetY + (y + 0.5) * tileSize);
     }
     ctx.restore();
   }
@@ -1863,6 +2113,61 @@ export class CanvasRenderer {
       }
     }
 
+    // Individual enemy attack range & Saint aura inspection overlay (0 extra fillRect!)
+    if (options.enemyInspection !== undefined && options.enemyInspection !== null) {
+      const ei = options.enemyInspection;
+      if (ei.auraTiles.length > 0) {
+        ctx.save();
+        ctx.fillStyle = 'rgba(168, 85, 247, 0.12)';
+        ctx.beginPath();
+        for (let i = 0; i < ei.auraTiles.length; i++) {
+          const ac = ei.auraTiles[i]!;
+          const vp = mapBoardCoord(ac, state.width, state.height, flip);
+          ctx.rect(offsetX + vp.x * tileSize + 1, offsetY + vp.y * tileSize + 1, tileSize - 2, tileSize - 2);
+        }
+        ctx.fill();
+        ctx.restore();
+      }
+      if (ei.attackCoords.length > 0) {
+        ctx.save();
+        ctx.fillStyle = `rgba(244, 63, 94, ${0.22 * pulse})`;
+        ctx.beginPath();
+        for (let i = 0; i < ei.attackCoords.length; i++) {
+          const tc = ei.attackCoords[i]!;
+          if ((state.fog[tc.y]?.[tc.x] ?? 'UNEXPLORED') === 'UNEXPLORED') continue;
+          const vp = mapBoardCoord(tc, state.width, state.height, flip);
+          ctx.rect(offsetX + vp.x * tileSize + 1, offsetY + vp.y * tileSize + 1, tileSize - 2, tileSize - 2);
+        }
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(251, 113, 133, 0.82)';
+        ctx.lineWidth = Math.max(1.5, tileSize * 0.036);
+        ctx.setLineDash([4, 3]);
+        for (let i = 0; i < ei.attackCoords.length; i++) {
+          const tc = ei.attackCoords[i]!;
+          if ((state.fog[tc.y]?.[tc.x] ?? 'UNEXPLORED') === 'UNEXPLORED') continue;
+          const vp = mapBoardCoord(tc, state.width, state.height, flip);
+          ctx.strokeRect(
+            offsetX + vp.x * tileSize + 2,
+            offsetY + vp.y * tileSize + 2,
+            tileSize - 4,
+            tileSize - 4,
+          );
+        }
+        ctx.setLineDash([]);
+        ctx.restore();
+      }
+      const ovp = mapBoardCoord(ei.origin, state.width, state.height, flip);
+      drawCornerBrackets(
+        ctx,
+        offsetX + ovp.x * tileSize + 2,
+        offsetY + ovp.y * tileSize + 2,
+        tileSize - 4,
+        tileSize * 0.24,
+        '#fb7185',
+        2.5,
+      );
+    }
+
     // Optional Skirmish secret deployment zone highlight (walkable squares in deploy rows)
     if (options.deployZoneRows !== undefined && options.deployZoneRows.length > 0) {
       for (let r = 0; r < options.deployZoneRows.length; r++) {
@@ -1912,9 +2217,17 @@ export class CanvasRenderer {
     const showMoves = options.activeAbility === null;
     const showLethal = options.showLethalWarnings !== false;
     const lethalPulse4Fps = Math.floor(timeMs / 250) % 2 === 0;
+    const metaByKey = new Map<string, LegalMoveMeta>();
+    if (options.legalMovesMeta !== undefined) {
+      for (let i = 0; i < options.legalMovesMeta.length; i++) {
+        const m = options.legalMovesMeta[i]!;
+        metaByKey.set(`${m.to.x},${m.to.y}`, m);
+      }
+    }
     if (showMoves) {
       for (let i = 0; i < options.legalMoves.length; i++) {
         const move = options.legalMoves[i]!;
+        const meta = metaByKey.get(`${move.to.x},${move.to.y}`);
         const vp = mapBoardCoord(move.to, state.width, state.height, flip);
         const px = offsetX + vp.x * tileSize;
         const py = offsetY + vp.y * tileSize;
@@ -1923,7 +2236,34 @@ export class CanvasRenderer {
         const waveDist = Math.abs(move.to.x - move.from.x) + Math.abs(move.to.y - move.from.y);
         const waveFactor = 0.88 + 0.14 * Math.sin(timeMs * 0.008 - waveDist * 0.52);
 
-        if (move.isHazardous && showLethal) {
+        if (meta?.disobeyed === true) {
+          ctx.save();
+          ctx.fillStyle = `rgba(217, 70, 239, ${0.24 * pulse})`;
+          ctx.beginPath();
+          ctx.rect(px + 1, py + 1, tileSize - 2, tileSize - 2);
+          ctx.fill();
+          ctx.strokeStyle = '#e879f9';
+          ctx.lineWidth = Math.max(2, tileSize * 0.048);
+          ctx.setLineDash([4, 3]);
+          ctx.strokeRect(px + 2, py + 2, tileSize - 4, tileSize - 4);
+          ctx.setLineDash([]);
+          const bw = Math.max(14, Math.round(tileSize * 0.34));
+          const bh = Math.max(13, Math.round(tileSize * 0.28));
+          ctx.fillStyle = 'rgba(30, 8, 36, 0.92)';
+          ctx.beginPath();
+          ctx.rect(Math.round(cx - bw * 0.5), Math.round(cy - bh * 0.5), bw, bh);
+          ctx.fill();
+          ctx.fillStyle = '#f5d0fe';
+          ctx.font = `700 ${Math.max(10, Math.round(tileSize * 0.24))}px 'Pixelify Sans', 'Courier New', monospace`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText('!', Math.round(cx), Math.round(cy + 1));
+          ctx.restore();
+        } else if (
+          showLethal &&
+          (move.isHazardous ||
+            (meta?.lethalWarning !== undefined && meta.lethalWarning !== 'MIASMA'))
+        ) {
           ctx.fillStyle = `rgba(239, 68, 68, ${0.24 * pulse})`;
           ctx.fillRect(px + 1, py + 1, tileSize - 2, tileSize - 2);
           ctx.strokeStyle = '#ef4444';
@@ -1934,10 +2274,30 @@ export class CanvasRenderer {
           ctx.fillStyle = 'rgba(239, 68, 68, 0.24)';
           ctx.fillRect(px + 1, py + 1, tileSize - 2, tileSize - 2);
           drawCornerBrackets(ctx, px + 4, py + 4, tileSize - 8, tileSize * 0.24, '#f87171', 2.4);
+          if (showLethal && meta?.lethalWarning === 'MIASMA') {
+            ctx.strokeStyle = '#a3e635';
+            ctx.lineWidth = Math.max(1.5, tileSize * 0.04);
+            ctx.strokeRect(px + 2, py + 2, tileSize - 4, tileSize - 4);
+          }
         } else if (move.resolution.brokeShield) {
           ctx.fillStyle = 'rgba(56, 189, 248, 0.2)';
           ctx.fillRect(px + 1, py + 1, tileSize - 2, tileSize - 2);
           drawCornerBrackets(ctx, px + 4, py + 4, tileSize - 8, tileSize * 0.24, '#38bdf8', 2.4);
+        } else if (showLethal && meta?.lethalWarning === 'MIASMA') {
+          ctx.save();
+          ctx.fillStyle = `rgba(132, 204, 22, ${0.22 * pulse})`;
+          ctx.beginPath();
+          ctx.rect(px + 1, py + 1, tileSize - 2, tileSize - 2);
+          ctx.fill();
+          ctx.strokeStyle = '#a3e635';
+          ctx.lineWidth = Math.max(2, tileSize * 0.042);
+          ctx.strokeRect(px + 2, py + 2, tileSize - 4, tileSize - 4);
+          ctx.fillStyle = '#ecfccb';
+          ctx.font = `700 ${Math.max(9, Math.round(tileSize * 0.22))}px 'Pixelify Sans', 'Courier New', monospace`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText('SİS', Math.round(cx), Math.round(cy));
+          ctx.restore();
         } else if (move.resolution.slid) {
           const u = Math.max(2, Math.round(tileSize / TILE_PX));
           const half = Math.max(u * 2, Math.round(tileSize * 0.16 * waveFactor / u) * u);
@@ -2030,19 +2390,63 @@ export class CanvasRenderer {
     flip: boolean,
   ): void {
     const dashOffset = -(timeMs * 0.03) % 24;
+    const pulse = 0.72 + 0.28 * Math.sin(timeMs * 0.008);
     const mapPath = (path: readonly Coord[]): Coord[] =>
       path.map((c) => mapBoardCoord(c, state.width, state.height, flip));
 
+    // Moral protection tether lines for fragile (Composure === 1) selected piece
+    if (
+      options.selectedCoord !== null &&
+      options.moralLinks !== undefined &&
+      options.moralLinks !== null
+    ) {
+      const svp = mapBoardCoord(options.selectedCoord, state.width, state.height, flip);
+      const sx = Math.round(offsetX + (svp.x + 0.5) * tileSize);
+      const sy = Math.round(offsetY + (svp.y + 0.5) * tileSize);
+      ctx.save();
+      if (options.moralLinks.protected) {
+        ctx.strokeStyle = 'rgba(45, 212, 191, 0.85)';
+        ctx.lineWidth = Math.max(2, tileSize * 0.045);
+        ctx.setLineDash([5, 4]);
+        ctx.lineDashOffset = dashOffset * 0.6;
+        for (let i = 0; i < options.moralLinks.protectors.length; i++) {
+          const prot = options.moralLinks.protectors[i]!;
+          const pvp = mapBoardCoord(prot, state.width, state.height, flip);
+          const px = Math.round(offsetX + (pvp.x + 0.5) * tileSize);
+          const py = Math.round(offsetY + (pvp.y + 0.5) * tileSize);
+          ctx.beginPath();
+          ctx.moveTo(px, py);
+          ctx.lineTo(sx, sy);
+          ctx.stroke();
+        }
+      } else {
+        ctx.strokeStyle = `rgba(244, 63, 94, ${0.85 * pulse})`;
+        ctx.lineWidth = Math.max(2, tileSize * 0.05);
+        ctx.setLineDash([4, 3]);
+        ctx.strokeRect(
+          offsetX + svp.x * tileSize - 2,
+          offsetY + svp.y * tileSize - 2,
+          tileSize + 4,
+          tileSize + 4,
+        );
+      }
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
+    const activePreview = options.pendingAction ?? options.hoverConsequence ?? null;
+    const focusCoord = options.pendingAction?.targetCoord ?? options.hoveredCoord;
+
     if (options.activeAbility === null) {
-      const hoveredMove =
-        options.hoveredCoord !== null
-          ? options.legalMoves.find((m) => coordEquals(m.to, options.hoveredCoord!))
+      const focusedMove =
+        focusCoord !== null
+          ? options.legalMoves.find((m) => coordEquals(m.to, focusCoord))
           : undefined;
 
       for (let i = 0; i < options.legalMoves.length; i++) {
         const move = options.legalMoves[i]!;
         if (!move.resolution.slid) continue;
-        const isHovered = hoveredMove === move;
+        const isFocused = focusedMove === move;
         const viewPath = mapPath(move.resolution.path);
         if (viewPath.length < 2) continue;
 
@@ -2053,13 +2457,13 @@ export class CanvasRenderer {
           offsetY,
           tileSize,
           move.isHazardous
-            ? isHovered
+            ? isFocused
               ? '#ef4444'
               : 'rgba(239, 68, 68, 0.45)'
-            : isHovered
+            : isFocused
               ? '#38bdf8'
               : 'rgba(56, 189, 248, 0.4)',
-          isHovered ? Math.max(3, tileSize * 0.068) : Math.max(1.6, tileSize * 0.036),
+          isFocused ? Math.max(3, tileSize * 0.068) : Math.max(1.6, tileSize * 0.036),
           dashOffset,
         );
 
@@ -2068,8 +2472,8 @@ export class CanvasRenderer {
         const ey = offsetY + (end.y + 0.5) * tileSize;
 
         if (move.resolution.fellInPit || move.resolution.endsOnBurning) {
-          this.drawSkullMarker(ctx, ex, ey, tileSize * (isHovered ? 0.25 : 0.17));
-        } else if (isHovered && move.resolution.finalPos !== null) {
+          this.drawSkullMarker(ctx, ex, ey, tileSize * (isFocused ? 0.25 : 0.17));
+        } else if (isFocused && move.resolution.finalPos !== null) {
           ctx.fillStyle = move.resolution.captured ? '#f87171' : '#38bdf8';
           ctx.beginPath();
           ctx.arc(ex, ey, tileSize * 0.14, 0, Math.PI * 2);
@@ -2081,7 +2485,7 @@ export class CanvasRenderer {
       for (let i = 0; i < options.legalMoves.length; i++) {
         const move = options.legalMoves[i]!;
         if (move.isDrifted !== true || move.resolution.slid) continue;
-        const isHovered = hoveredMove !== undefined && coordEquals(hoveredMove.to, move.to);
+        const isFocused = focusedMove !== undefined && coordEquals(focusedMove.to, move.to);
         const viewPath = mapPath(move.resolution.path);
         if (viewPath.length < 3) continue;
         this.drawDashedPolyline(
@@ -2090,14 +2494,14 @@ export class CanvasRenderer {
           offsetX,
           offsetY,
           tileSize,
-          isHovered ? '#fb923c' : 'rgba(192, 132, 252, 0.55)',
-          isHovered ? Math.max(2.8, tileSize * 0.062) : Math.max(1.6, tileSize * 0.036),
+          isFocused ? '#fb923c' : 'rgba(192, 132, 252, 0.55)',
+          isFocused ? Math.max(2.8, tileSize * 0.062) : Math.max(1.6, tileSize * 0.036),
           dashOffset,
         );
       }
 
-      if (hoveredMove !== undefined && hoveredMove.resolution.brokeShield && !hoveredMove.resolution.slid) {
-        const viewPath = mapPath(hoveredMove.resolution.path);
+      if (focusedMove !== undefined && focusedMove.resolution.brokeShield && !focusedMove.resolution.slid) {
+        const viewPath = mapPath(focusedMove.resolution.path);
         if (viewPath.length >= 2) {
           this.drawDashedPolyline(
             ctx,
@@ -2113,22 +2517,22 @@ export class CanvasRenderer {
       }
     }
 
-    const hoveredAbility =
-      options.hoveredCoord !== null
+    const focusedAbility =
+      focusCoord !== null
         ? options.legalAbilities.find(
             (a) =>
-              coordEquals(a.target, options.hoveredCoord!) &&
+              coordEquals(a.target, focusCoord) &&
               (options.activeAbility === null || options.activeAbility === a.ability),
           )
         : undefined;
 
-    if (hoveredAbility?.ability === 'PUSH' && hoveredAbility.pushPreview !== undefined) {
-      const pp = hoveredAbility.pushPreview;
+    if (focusedAbility?.ability === 'PUSH' && focusedAbility.pushPreview !== undefined) {
+      const pp = focusedAbility.pushPreview;
       if (!pp.blocked) {
         const rawPath: Coord[] =
           pp.slidePath.length > 0
-            ? [hoveredAbility.target, ...pp.slidePath]
-            : [hoveredAbility.target, pp.dest];
+            ? [focusedAbility.target, ...pp.slidePath]
+            : [focusedAbility.target, pp.dest];
         const pushPath = mapPath(rawPath);
         this.drawDashedPolyline(
           ctx,
@@ -2150,6 +2554,128 @@ export class CanvasRenderer {
           );
         }
       }
+    }
+
+    // Domino & Trap Consequence Overlays (from activePreview or trapInspection)
+    const arrowPreviews: RenderArrowPreview[] = [];
+    const gasChainTiles: Coord[] = [];
+    const blastTiles: Coord[] = [];
+    if (activePreview !== null) {
+      for (let i = 0; i < activePreview.plateArrowPaths.length; i++) {
+        arrowPreviews.push(activePreview.plateArrowPaths[i]!);
+      }
+      for (let i = 0; i < activePreview.gasChainTiles.length; i++) {
+        gasChainTiles.push(activePreview.gasChainTiles[i]!);
+      }
+      for (let i = 0; i < activePreview.explosiveBlastTiles.length; i++) {
+        blastTiles.push(activePreview.explosiveBlastTiles[i]!);
+      }
+    }
+    if (options.trapInspection !== undefined && options.trapInspection !== null) {
+      for (let i = 0; i < options.trapInspection.arrowPaths.length; i++) {
+        arrowPreviews.push(options.trapInspection.arrowPaths[i]!);
+      }
+      for (let i = 0; i < options.trapInspection.gasChainTiles.length; i++) {
+        gasChainTiles.push(options.trapInspection.gasChainTiles[i]!);
+      }
+    }
+
+    // Explosive + blast zone preview
+    if (blastTiles.length > 0) {
+      ctx.save();
+      ctx.fillStyle = `rgba(239, 68, 68, ${0.26 * pulse})`;
+      ctx.beginPath();
+      for (let i = 0; i < blastTiles.length; i++) {
+        const bt = blastTiles[i]!;
+        const vp = mapBoardCoord(bt, state.width, state.height, flip);
+        ctx.rect(offsetX + vp.x * tileSize + 2, offsetY + vp.y * tileSize + 2, tileSize - 4, tileSize - 4);
+      }
+      ctx.fill();
+      ctx.restore();
+      for (let i = 0; i < blastTiles.length; i++) {
+        const bt = blastTiles[i]!;
+        const vp = mapBoardCoord(bt, state.width, state.height, flip);
+        drawCornerBrackets(
+          ctx,
+          offsetX + vp.x * tileSize + 3,
+          offsetY + vp.y * tileSize + 3,
+          tileSize - 6,
+          tileSize * 0.24,
+          '#fb923c',
+          2.2,
+        );
+      }
+    }
+
+    // Miasma BFS chain detonation tiles
+    if (gasChainTiles.length > 0) {
+      ctx.save();
+      ctx.fillStyle = `rgba(249, 115, 22, ${0.32 * pulse})`;
+      ctx.beginPath();
+      for (let i = 0; i < gasChainTiles.length; i++) {
+        const gt = gasChainTiles[i]!;
+        const vp = mapBoardCoord(gt, state.width, state.height, flip);
+        ctx.rect(offsetX + vp.x * tileSize + 1, offsetY + vp.y * tileSize + 1, tileSize - 2, tileSize - 2);
+      }
+      ctx.fill();
+      ctx.strokeStyle = '#fb923c';
+      ctx.lineWidth = Math.max(1.8, tileSize * 0.042);
+      for (let i = 0; i < gasChainTiles.length; i++) {
+        const gt = gasChainTiles[i]!;
+        const vp = mapBoardCoord(gt, state.width, state.height, flip);
+        const gx = offsetX + vp.x * tileSize;
+        const gy = offsetY + vp.y * tileSize;
+        ctx.strokeRect(gx + 2, gy + 2, tileSize - 4, tileSize - 4);
+        ctx.beginPath();
+        ctx.moveTo(gx + tileSize * 0.3, gy + tileSize * 0.3);
+        ctx.lineTo(gx + tileSize * 0.7, gy + tileSize * 0.7);
+        ctx.moveTo(gx + tileSize * 0.7, gy + tileSize * 0.3);
+        ctx.lineTo(gx + tileSize * 0.3, gy + tileSize * 0.7);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // Pressure plate / arrow emitter firing trajectories
+    for (let i = 0; i < arrowPreviews.length; i++) {
+      const ap = arrowPreviews[i]!;
+      const viewRay = mapPath([ap.from, ...ap.path]);
+      if (viewRay.length < 2) continue;
+      this.drawDashedPolyline(
+        ctx,
+        viewRay,
+        offsetX,
+        offsetY,
+        tileSize,
+        ap.flaming ? '#fb923c' : '#fde047',
+        Math.max(2.6, tileSize * 0.058),
+        dashOffset * 1.4,
+      );
+    }
+
+    // Pending confirmation target lock brackets (2-tap confirm visual)
+    if (options.pendingAction !== undefined && options.pendingAction !== null) {
+      const pa = options.pendingAction;
+      const vp = mapBoardCoord(pa.targetCoord, state.width, state.height, flip);
+      const px = offsetX + vp.x * tileSize;
+      const py = offsetY + vp.y * tileSize;
+      const lockColor =
+        pa.severity === 'danger'
+          ? '#ef4444'
+          : pa.severity === 'warn'
+            ? '#f59e0b'
+            : pa.severity === 'tactical'
+              ? '#38bdf8'
+              : '#34d399';
+      drawCornerBrackets(
+        ctx,
+        px + 1,
+        py + 1,
+        tileSize - 2,
+        tileSize * 0.3,
+        lockColor,
+        Math.max(3, tileSize * 0.065),
+      );
     }
   }
 

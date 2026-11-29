@@ -27,6 +27,9 @@ export interface UiPrefsState {
   crtThemeEnabled: boolean;
   calmScreen: boolean;
   showLethalWarnings: boolean;
+  confirmAllMoves: boolean;
+  hapticsEnabled: boolean;
+  seenTips: string[];
   act4Switches: [boolean, boolean];
   act4Cleared: boolean;
   dailyCompleted: DailyCompletionMeta | null;
@@ -41,6 +44,9 @@ export function createDefaultUiPrefs(): UiPrefsState {
     crtThemeEnabled: false,
     calmScreen: false,
     showLethalWarnings: true,
+    confirmAllMoves: false,
+    hapticsEnabled: true,
+    seenTips: [],
     act4Switches: [false, false],
     act4Cleared: false,
     dailyCompleted: null,
@@ -100,6 +106,12 @@ export function loadUiPrefs(storageOverride?: StorageLike): UiPrefsState {
       calmScreen: parsed['calmScreen'] === true,
       showLethalWarnings:
         typeof parsed['showLethalWarnings'] === 'boolean' ? parsed['showLethalWarnings'] : true,
+      confirmAllMoves: parsed['confirmAllMoves'] === true,
+      hapticsEnabled:
+        typeof parsed['hapticsEnabled'] === 'boolean' ? parsed['hapticsEnabled'] : true,
+      seenTips: Array.isArray(parsed['seenTips'])
+        ? (parsed['seenTips'] as unknown[]).filter((x): x is string => typeof x === 'string')
+        : [],
       act4Switches: [switchesRaw[0] === true, switchesRaw[1] === true],
       act4Cleared: parsed['act4Cleared'] === true,
       dailyCompleted:

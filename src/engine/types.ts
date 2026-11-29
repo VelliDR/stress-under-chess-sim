@@ -291,7 +291,8 @@ export type ComposureChangeReason =
   | 'BREAKDOWN_RECOVERY'
   | 'CLEANSE'
   | 'SHIELD_BROKEN'
-  | 'CAPTURE';
+  | 'CAPTURE'
+  | 'WATCHTOWER';
 
 export type V3GameEvent =
   // Zindan & Kimya

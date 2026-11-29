@@ -77,7 +77,7 @@ export class CodexModal {
 
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
-    closeBtn.className = 'tfc-btn';
+    closeBtn.className = 'tfc-btn sucs-modal-close';
     closeBtn.textContent = '✕ Kapat [Esc]';
     closeBtn.addEventListener('click', () => {
       this.opts.playClickSfx();

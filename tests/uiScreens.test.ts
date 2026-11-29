@@ -32,6 +32,9 @@ describe('FAZ UI-5 — Menu Prefs, 20-Segment Army Builder Battery & Hidden 2-Ro
     def.crtThemeUnlocked = true;
     def.dailyCompleted = { date: '2026-11-25', turns: 9 };
     def.stats.bestRooms = 5;
+    def.confirmAllMoves = true;
+    def.hapticsEnabled = false;
+    def.seenTips = ['PUSHER', 'WATCHTOWER'];
 
     expect(saveUiPrefs(def, storage)).toBe(true);
     expect(storage.store[UI_PREFS_STORAGE_KEY]).toBeDefined();

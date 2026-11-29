@@ -293,8 +293,9 @@ function computeSpeechBubbleDimensions(
   boardPixelW: number,
   extraLeftPad = 0,
 ): { boxW: number; boxH: number; lines: string[]; maxCharsPerLine: number } {
-  const maxBoxW = Math.max(196, Math.min(324, Math.round(boardPixelW * 0.64)));
-  const maxCharsPerLine = Math.max(22, Math.floor((maxBoxW - 22 - extraLeftPad) / 7.3));
+  const clampedBoardMax = Math.max(150, boardPixelW - 8);
+  const maxBoxW = Math.min(clampedBoardMax, Math.max(176, Math.min(324, Math.round(boardPixelW * 0.72))));
+  const maxCharsPerLine = Math.max(18, Math.floor((maxBoxW - 22 - extraLeftPad) / 7.3));
   const words = plainText.split(' ');
   const lines: string[] = [];
   let line = '';
@@ -865,9 +866,16 @@ export class SpeechOverlay {
 
     // Üst üçte birlik alanda Büyükusta-OS komuta bandı
     const bandTop = Math.round(offsetY + barH + 6);
-    const bandW = Math.round(boardPixelW - 24);
-    const bandX = Math.round(offsetX + 12 + glitchDx);
-    const bandH = 54;
+    const sidePad = boardPixelW < 360 ? 6 : 12;
+    const bandW = Math.max(160, Math.round(boardPixelW - sidePad * 2));
+    const bandX = Math.round(offsetX + sidePad + glitchDx);
+
+    const maxChars = Math.max(22, Math.floor((bandW - 20) / 7.2));
+    const revealedText = band.parsed.plainText.slice(0, band.revealCount);
+    const wrapped = computeSpeechBubbleDimensions(revealedText, band.speaker, bandW + 40);
+    const maxLines = boardPixelW < 420 ? 3 : 2;
+    const displayLines = wrapped.lines.slice(0, maxLines).map((l) => l.slice(0, maxChars));
+    const bandH = displayLines.length > 2 ? 70 : 54;
 
     if (!calmScreen && band.ageMs < band.glitchMs) {
       // 90ms yatay CRT RGB ayrışma çizgisi
@@ -899,11 +907,6 @@ export class SpeechOverlay {
     ctx.textBaseline = 'top';
     ctx.fillStyle = accent;
     ctx.fillText(`// ${band.speaker}`, bandX + 10, bandTop + 5);
-
-    const maxChars = Math.max(26, Math.floor((bandW - 20) / 7.2));
-    const revealedText = band.parsed.plainText.slice(0, band.revealCount);
-    const wrapped = computeSpeechBubbleDimensions(revealedText, band.speaker, bandW + 40);
-    const displayLines = wrapped.lines.slice(0, 2).map((l) => l.slice(0, maxChars));
 
     this.renderRichLines(
       ctx,

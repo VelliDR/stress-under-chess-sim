@@ -1500,6 +1500,12 @@ export function stepGame(
     if (moverSurvived && survivingMover !== undefined) {
       applyFrostTouch(next.pieces, survivingMover, shieldBrokenTargetId, events);
 
+      // Gözetleme Kulesine (WATCHTOWER) çıkışta moral toparlaması (+1 Dayanıklılık)
+      const landedTile = getTile(next, survivingMover.pos);
+      if (landedTile?.type === 'WATCHTOWER') {
+        adjustComposure(survivingMover, 1, 'WATCHTOWER', events, ctx.newlyFrozenIds);
+      }
+
       if (shouldPromotePawn(survivingMover, survivingMover.pos, next.height)) {
         const fromType = survivingMover.type;
         survivingMover.type = 'QUEEN';

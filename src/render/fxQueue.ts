@@ -1035,9 +1035,9 @@ export class FxQueue {
         }
 
         case 'COMPOSURE_CHANGED': {
-          if (ev.to < ev.from) {
-            const p = allPieces.find((x) => x.id === ev.pieceId);
-            if (p && isCoordVisible(p.pos, prevView, nextView)) {
+          const p = allPieces.find((x) => x.id === ev.pieceId);
+          if (p && isCoordVisible(p.pos, prevView, nextView)) {
+            if (ev.to < ev.from) {
               pendingSteps.push({
                 kind: 'COMPOSURE_CRACK',
                 durationMs: 70,
@@ -1046,6 +1046,21 @@ export class FxQueue {
                 pieceId: ev.pieceId,
                 pos: { x: p.pos.x, y: p.pos.y },
                 color: '#c084fc',
+              });
+            } else if (
+              ev.to > ev.from &&
+              (ev.reason === 'CAPTURE' || ev.reason === 'WATCHTOWER' || ev.reason === 'CLEANSE')
+            ) {
+              pendingSteps.push({
+                kind: 'PSYCH_FX',
+                durationMs: 110,
+                elapsedMs: 0,
+                started: false,
+                pieceId: ev.pieceId,
+                pos: { x: p.pos.x, y: p.pos.y },
+                label: ev.reason === 'WATCHTOWER' ? 'KULE +1 MORAL' : '+1 MORAL!',
+                color: '#34d399',
+                shakeIntensity: 0,
               });
             }
           }

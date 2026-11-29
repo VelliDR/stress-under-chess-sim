@@ -63,6 +63,7 @@ import {
 } from '../engine/board';
 import { getPieceVisionRadius } from '../engine/fog';
 import { computeStateHash } from '../engine/prng';
+import { buildLegalMovesMeta } from '../engine/psychology';
 import { stepGame } from '../engine/reducer';
 import { getLegalAbilities, LegalAbility } from '../engine/traits';
 import {
@@ -78,6 +79,7 @@ import {
   GameEvent,
   GameState,
   LegalMove,
+  LegalMoveMeta,
   MAX_TRAITS_PER_PIECE,
   Piece,
   PieceType,
@@ -91,7 +93,12 @@ import {
   VisibleState,
 } from '../engine/types';
 import { getVisibleState, getVisibleStateForPerspective } from '../engine/visibility';
-import { CanvasRenderer, IntentArrow, localPointToTile } from '../render/canvasRenderer';
+import {
+  CanvasRenderer,
+  IntentArrow,
+  localPointToTile,
+  RenderDragVisual,
+} from '../render/canvasRenderer';
 import { FxQueue } from '../render/fxQueue';
 import { SpeechOverlay } from '../render/speechOverlay';
 import { RenderTheme } from '../render/spriteCache';
@@ -128,6 +135,18 @@ import { type PixelIconName, renderPixelIconSvg } from './pixelIcons';
 import { getSandboxPreset, SANDBOX_PRESETS } from './sandboxPresets';
 import { SettingsModal } from './settingsModal';
 import { renderSquadSelectView } from './squadSelect';
+import {
+  ActionConsequencePreview,
+  computeActionConsequencePreview,
+  computeEnemyInspectionPreview,
+  computeMoralProtectionLinks,
+  computeTrapInspectionPreview,
+  detectContextualFirstTip,
+  didActionRevealNewEnemyInfo,
+  EnemyInspectionPreview,
+  MoralProtectionLinks,
+  TrapInspectionPreview,
+} from './tacticalPreview';
 
 type PerspectiveMode = 'AUTO' | FogPerspective;
 type EnemyControlMode = 'MANUAL' | 'CAMPAIGN_AI' | 'SKIRMISH_AI';
@@ -165,7 +184,7 @@ const TILE_INFO: Readonly<Record<TileType, { name: string; desc: string }>> = {
   },
   WATCHTOWER: {
     name: 'Gözetleme Kulesi',
-    desc: 'Üzerindeki taşın görüş yarıçapına +2 ekler.',
+    desc: 'Üzerindeki taşın görüş yarıçapına +2 ekler ve buraya inen taş +1 Dayanıklılık toparlar.',
   },
   BURNING: {
     name: 'Yanan Kare',
@@ -367,6 +386,12 @@ function describeEvent(
       return `Zindan kazıkları hareket etti (${ev.changes.length} kare)`;
     case 'COMPOSURE_CHANGED': {
       const p = piecesById?.[ev.pieceId];
+      const reasonSuffix =
+        ev.reason === 'WATCHTOWER'
+          ? ' (Gözcü Kulesi +1 Moral)'
+          : ev.reason === 'CAPTURE'
+            ? ' (Ele geçirme +1 Moral)'
+            : '';
       if (p !== undefined) {
         const owner = p.side === 'PLAYER' ? 'Oyuncu ' : p.side === 'ENEMY' ? 'Düşman ' : '';
         const aliasMap: Record<string, string> = {
@@ -376,9 +401,9 @@ function describeEvent(
         };
         const label = PIECE_NAMES[p.type as PieceType] ?? aliasMap[p.type] ?? p.type;
         const coordPart = p.pos !== undefined ? ` (${formatCoord(p.pos, boardHeight)})` : '';
-        return `${owner}${label}${coordPart} dayanıklılığı: ${ev.from} → ${ev.to}`;
+        return `${owner}${label}${coordPart} dayanıklılığı: ${ev.from} → ${ev.to}${reasonSuffix}`;
       }
-      return `Taş dayanıklılığı değişti: ${ev.from} → ${ev.to}`;
+      return `Taş dayanıklılığı değişti: ${ev.from} → ${ev.to}${reasonSuffix}`;
     }
     case 'PIECE_BREAKDOWN':
       return `Sinir krizi! Taş 1 tur dondu (${formatCoord(ev.at, boardHeight)})`;
@@ -497,7 +522,19 @@ export class UiController {
   private hoveredCoord: Coord | null = null;
   private activeAbility: AbilityId | null = null;
   private legalMoves: LegalMove[] = [];
+  private legalMovesMeta: LegalMoveMeta[] = [];
   private legalAbilities: LegalAbility[] = [];
+  private pendingAction: ActionConsequencePreview | null = null;
+  private hoverConsequence: ActionConsequencePreview | null = null;
+  private enemyInspection: EnemyInspectionPreview | null = null;
+  private trapInspection: TrapInspectionPreview | null = null;
+  private moralLinks: MoralProtectionLinks | null = null;
+  private dragVisual: RenderDragVisual | null = null;
+  private aiThinking = false;
+  private campaignRoomUndoLeft = 1;
+  private campaignUndoEntry: UndoEntry | null = null;
+  private campaignUndoBlockReason = '';
+  private lastKingCheckTurn = -1;
   private showThreatOverlay = true;
   private cachedThreatCoords: Coord[] = [];
   private lastVisibleMove: { from: Coord; to: Coord } | null = null;
@@ -524,13 +561,19 @@ export class UiController {
   // Board & stage HUD refs (re-created when entering SANDBOX / BATTLE / BOSS_BATTLE / SKIRMISH_DEPLOY)
   private canvasEl: HTMLCanvasElement | null = null;
   private canvasWrapEl: HTMLDivElement | null = null;
+  private stageEl: HTMLElement | null = null;
   private abilityGroupEl: HTMLDivElement | null = null;
+  private contextHintBarEl: HTMLDivElement | null = null;
+  private nextPieceBtnEl: HTMLButtonElement | null = null;
+  private campaignUndoBtnEl: HTMLButtonElement | null = null;
   private passBtnEl: HTMLButtonElement | null = null;
   private undoBtnEl: HTMLButtonElement | null = null;
   private statusBannerEl: HTMLDivElement | null = null;
   private postBattleCtaEl: HTMLDivElement | null = null;
+  private inspectCompactEl: HTMLDivElement | null = null;
   private inspectCardEl: HTMLDivElement | null = null;
   private inspectorBodyEl: HTMLDivElement | null = null;
+  private inspectExpanded = false;
   private eventLogListEl: HTMLUListElement | null = null;
   private hashCodeEl: HTMLSpanElement | null = null;
   private campaignHudEl: HTMLDivElement | null = null;
@@ -659,10 +702,17 @@ export class UiController {
       if (!onBoard) return;
       if (this.hotseatHandoffEl !== null) return;
 
-      if (e.code === 'Enter' && this.isHotseatWaitingNext()) {
-        e.preventDefault();
-        this.advanceHotseatTurn();
-        return;
+      if (e.code === 'Enter') {
+        if (this.pendingAction !== null) {
+          e.preventDefault();
+          this.confirmActivePendingAction();
+          return;
+        }
+        if (this.isHotseatWaitingNext()) {
+          e.preventDefault();
+          this.advanceHotseatTurn();
+          return;
+        }
       }
 
       if (e.code === 'Tab') {
@@ -672,11 +722,17 @@ export class UiController {
         e.preventDefault();
         if (this.logDrawerOpen || this.roomPopoverOpen) {
           this.closeFloatingDrawers();
+        } else if (this.pendingAction !== null) {
+          this.pendingAction = null;
+          this.refreshContextBar();
         } else if (this.selectedCoord !== null || this.activeAbility !== null) {
           this.clearSelection();
-        } else if (this.inspectedCoord !== null) {
+        } else if (this.enemyInspection !== null || this.trapInspection !== null || this.inspectedCoord !== null) {
           this.inspectedCoord = null;
+          this.enemyInspection = null;
+          this.trapInspection = null;
           this.refreshInspector();
+          this.refreshContextBar();
         } else if (this.fullscreen?.isPseudoFullscreen()) {
           void this.fullscreen.exit();
         } else {
@@ -695,9 +751,14 @@ export class UiController {
         } else {
           this.dispatchAction({ type: 'END_TURN' });
         }
-      } else if ((e.key === 'z' || e.key === 'Z') && this.screen === 'SANDBOX') {
-        e.preventDefault();
-        this.undoLastAction();
+      } else if (e.key === 'z' || e.key === 'Z') {
+        if (this.screen === 'SANDBOX') {
+          e.preventDefault();
+          this.undoLastAction();
+        } else if (this.activeBattleKind === 'CAMPAIGN') {
+          e.preventDefault();
+          this.undoCampaignAction();
+        }
       }
     };
 
@@ -897,6 +958,13 @@ export class UiController {
     return false;
   }
 
+  private isPortraitStageViewport(): boolean {
+    if (typeof window === 'undefined') return false;
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    return w <= 640 || (w <= 900 && h >= 540) || (h > w && w <= 1024);
+  }
+
   private isBoardScreen(): boolean {
     return this.screen === 'SANDBOX' || this.screen === 'BATTLE' || this.screen === 'BOSS_BATTLE';
   }
@@ -987,6 +1055,7 @@ export class UiController {
     if (this.deployToggleBtnEl !== null) {
       this.deployToggleBtnEl.classList.toggle('is-open', open);
     }
+    this.stageEl?.classList.toggle('is-deploy-open', open);
   }
 
   private syncFloatingDrawerDom(): void {
@@ -1217,8 +1286,31 @@ export class UiController {
     this.refreshTopBar();
   }
 
+  private resetTransientOverlays(): void {
+    this.legalMovesMeta = [];
+    this.pendingAction = null;
+    this.hoverConsequence = null;
+    this.enemyInspection = null;
+    this.trapInspection = null;
+    this.moralLinks = null;
+    this.dragVisual = null;
+  }
+
+  private triggerHaptic(pattern: number | number[]): void {
+    if (!this.uiPrefs.hapticsEnabled || this.calmScreen) return;
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      try {
+        navigator.vibrate(pattern);
+      } catch {
+        // Ignore browser gesture restrictions
+      }
+    }
+  }
+
   private teardownBoardScreen(): void {
     this.cancelAiTimer();
+    this.aiThinking = false;
+    this.resetTransientOverlays();
     this.mainMenuHandle?.destroy();
     this.mainMenuHandle = null;
     this.pauseModal?.close();
@@ -1246,14 +1338,20 @@ export class UiController {
     this.speechOverlay.clear();
     this.canvasEl = null;
     this.canvasWrapEl = null;
+    this.stageEl = null;
     this.abilityGroupEl = null;
+    this.contextHintBarEl = null;
+    this.nextPieceBtnEl = null;
+    this.campaignUndoBtnEl = null;
     this.passBtnEl = null;
     this.nextPlayerBtnEl = null;
     this.undoBtnEl = null;
     this.statusBannerEl = null;
     this.postBattleCtaEl = null;
+    this.inspectCompactEl = null;
     this.inspectCardEl = null;
     this.inspectorBodyEl = null;
+    this.inspectExpanded = false;
     this.eventLogListEl = null;
     this.hashCodeEl = null;
     this.campaignHudEl = null;
@@ -1425,12 +1523,18 @@ export class UiController {
     this.state = this.campaign.currentBattle;
     this.aiMemory = createAiMemory();
     this.undoStack = [];
+    this.campaignRoomUndoLeft = 1;
+    this.campaignUndoEntry = null;
+    this.campaignUndoBlockReason = '';
+    this.lastKingCheckTurn = -1;
+    this.aiThinking = false;
     this.selectedCoord = null;
     this.inspectedCoord = null;
     this.hoveredCoord = null;
     this.activeAbility = null;
     this.legalMoves = [];
     this.legalAbilities = [];
+    this.resetTransientOverlays();
     this.eventLog = [];
     this.pushLog(`${template.name} başladı!`);
     const introQuote = getRoomIntroQuote(template.id, this.getNarrativeTone(), this.state.rngState);
@@ -1524,7 +1628,9 @@ export class UiController {
 
   private renderBoardScreen(): void {
     const stage = document.createElement('main');
-    stage.className = 'sucs-stage';
+    stage.className = 'sucs-stage sucs-stage-battle';
+    this.stageEl = stage;
+    stage.classList.toggle('is-portrait-stage', this.isPortraitStageViewport());
 
     // 1. Tam ekran 100vw × 100dvh piksel canvas katmanı
     this.canvasWrapEl = document.createElement('div');
@@ -1544,7 +1650,7 @@ export class UiController {
 
     this.roomChipBtnEl = document.createElement('button');
     this.roomChipBtnEl.type = 'button';
-    this.roomChipBtnEl.className = 'px-chip';
+    this.roomChipBtnEl.className = 'px-chip sucs-room-chip';
     this.roomChipBtnEl.title =
       this.screen === 'SANDBOX'
         ? 'Kaos Laboratuvarı Kontrollerini Aç / Kapat'
@@ -1559,6 +1665,23 @@ export class UiController {
     this.roomPopoverEl = document.createElement('div');
     this.roomPopoverEl.className = 'sucs-hud-popover px-frame';
     this.roomPopoverEl.style.display = 'none';
+    const popTopHead = document.createElement('div');
+    popTopHead.className = 'sucs-drawer-header';
+    const popHeadTitle = document.createElement('span');
+    popHeadTitle.className = 'sucs-drawer-header-title';
+    popHeadTitle.textContent = this.screen === 'SANDBOX' ? 'KAOS LABORATUVARI' : 'GÖREV DETAYI';
+    const popCloseBtn = document.createElement('button');
+    popCloseBtn.type = 'button';
+    popCloseBtn.className = 'sucs-inspect-close';
+    popCloseBtn.innerHTML = renderPixelIconSvg('close', 12);
+    popCloseBtn.title = 'Paneli Kapat [Esc]';
+    popCloseBtn.setAttribute('aria-label', 'Paneli Kapat');
+    popCloseBtn.addEventListener('click', () => {
+      this.sfx.play('menuClick');
+      this.closeFloatingDrawers();
+    });
+    popTopHead.append(popHeadTitle, popCloseBtn);
+    this.roomPopoverEl.appendChild(popTopHead);
     if (this.screen === 'SANDBOX') {
       this.roomPopoverEl.appendChild(this.buildSandboxControlsCard());
     } else {
@@ -1603,7 +1726,7 @@ export class UiController {
     });
 
     const topIconBar = document.createElement('div');
-    topIconBar.className = 'sucs-icon-bar';
+    topIconBar.className = 'sucs-icon-bar sucs-top-icons';
     this.hudSpeedBtnEl = this.createPixelIconButton('speed1x', 'Animasyon Hızı (1x / 2x)', () =>
       this.toggleAnimationSpeed(),
     );
@@ -1619,16 +1742,20 @@ export class UiController {
     topIconBar.append(this.hudSpeedBtnEl, this.hudMuteBtnEl, codexIconBtn, pauseIconBtn);
     hudTr.append(this.hudStressChipEl, topIconBar);
 
-    // --- SOL-ALT: Bağlamsal Yüzen Piksel İnceleme Kartı (Hover / Dokunma ile açılır) ---
+    // --- SOL-ALT: Bağlamsal Yüzen Piksel İnceleme Kartı + Mobil Kompakt Şerit ---
     const hudBl = document.createElement('div');
     hudBl.className = 'sucs-hud-bl';
+    hudBl.style.display = 'none';
+    this.inspectCompactEl = document.createElement('div');
+    this.inspectCompactEl.className = 'sucs-inspect-compact px-frame';
+    this.inspectCompactEl.style.display = 'none';
     this.inspectCardEl = document.createElement('div');
     this.inspectCardEl.className = 'sucs-inspect-card px-frame';
     this.inspectCardEl.style.display = 'none';
     this.inspectorBodyEl = document.createElement('div');
     this.inspectorBodyEl.className = 'tfc-inspector-grid';
     this.inspectCardEl.appendChild(this.inspectorBodyEl);
-    hudBl.appendChild(this.inspectCardEl);
+    hudBl.append(this.inspectCompactEl, this.inspectCardEl);
 
     // --- ALT-ORTA: Yüzen Eylem Kümesi (Pas Geç, İt, Duvar Kır, 2P Sıradaki, Maç Sonu CTA) ---
     const hudBc = document.createElement('div');
@@ -1636,6 +1763,10 @@ export class UiController {
 
     this.postBattleCtaEl = document.createElement('div');
     this.postBattleCtaEl.style.display = 'none';
+
+    this.contextHintBarEl = document.createElement('div');
+    this.contextHintBarEl.className = 'sucs-context-bar px-frame';
+    this.contextHintBarEl.style.display = 'none';
 
     const actionCluster = document.createElement('div');
     actionCluster.className = 'sucs-action-cluster';
@@ -1645,6 +1776,14 @@ export class UiController {
 
     const turnActions = document.createElement('div');
     turnActions.className = 'tfc-btn-group sucs-turn-actions';
+
+    this.nextPieceBtnEl = this.createButton(
+      'Taş ⟳',
+      () => this.cycleSelectablePiece(),
+      'sucs-next-piece-btn',
+    );
+    this.nextPieceBtnEl.title = 'Sonraki oynanabilir taşı seç [Tab]';
+    turnActions.appendChild(this.nextPieceBtnEl);
 
     if (this.activeBattleKind === 'LOCAL_2P') {
       this.nextPlayerBtnEl = this.createButton(
@@ -1664,6 +1803,17 @@ export class UiController {
     this.passBtnEl.title = 'Turu Pas Geç [Space]';
     turnActions.appendChild(this.passBtnEl);
 
+    if (this.activeBattleKind === 'CAMPAIGN') {
+      this.campaignUndoBtnEl = this.createButton(
+        `Geri Al (${this.campaignRoomUndoLeft})`,
+        () => this.undoCampaignAction(),
+        'sucs-campaign-undo-btn',
+      );
+      this.campaignUndoBtnEl.title =
+        'Son hamleyi 1 kez geri al [Z] (yeni düşman keşfedilmediyse)';
+      turnActions.appendChild(this.campaignUndoBtnEl);
+    }
+
     if (this.screen === 'SANDBOX') {
       this.undoBtnEl = this.createButton('Geri Al [Z]', () => this.undoLastAction());
       const resetBtn = this.createButton('Sıfırla', () => this.resetPreset(), 'is-danger');
@@ -1671,7 +1821,7 @@ export class UiController {
     }
 
     actionCluster.append(this.abilityGroupEl, turnActions);
-    hudBc.append(this.postBattleCtaEl, actionCluster);
+    hudBc.append(this.postBattleCtaEl, this.contextHintBarEl, actionCluster);
 
     // --- SAĞ-ALT: Olay Günlüğü Çekmecesi + Taktik Anahtarlar + YouTube Tarzı Tam Ekran [F] ---
     const hudBr = document.createElement('div');
@@ -1685,9 +1835,24 @@ export class UiController {
     logHead.className = 'tfc-card-title';
     const logHeadingText = document.createElement('span');
     logHeadingText.textContent = 'OLAY GÜNLÜĞÜ [L]';
+    const logHeadRight = document.createElement('div');
+    logHeadRight.style.display = 'inline-flex';
+    logHeadRight.style.alignItems = 'center';
+    logHeadRight.style.gap = '6px';
     this.hashCodeEl = document.createElement('span');
     this.hashCodeEl.className = 'tfc-hash-code';
-    logHead.append(logHeadingText, this.hashCodeEl);
+    const logCloseBtn = document.createElement('button');
+    logCloseBtn.type = 'button';
+    logCloseBtn.className = 'sucs-inspect-close';
+    logCloseBtn.innerHTML = renderPixelIconSvg('close', 12);
+    logCloseBtn.title = 'Günlüğü Kapat [L / Esc]';
+    logCloseBtn.setAttribute('aria-label', 'Günlüğü Kapat');
+    logCloseBtn.addEventListener('click', () => {
+      this.sfx.play('menuClick');
+      this.closeFloatingDrawers();
+    });
+    logHeadRight.append(this.hashCodeEl, logCloseBtn);
+    logHead.append(logHeadingText, logHeadRight);
 
     this.eventLogListEl = document.createElement('ul');
     this.eventLogListEl.className = 'tfc-log-list';
@@ -1749,10 +1914,21 @@ export class UiController {
         this.state.height,
         this.shouldFlipBoard(),
       );
-      if (hit === null && (this.inspectedCoord !== null || this.selectedCoord !== null)) {
+      if (
+        hit === null &&
+        (this.inspectedCoord !== null ||
+          this.selectedCoord !== null ||
+          this.enemyInspection !== null ||
+          this.trapInspection !== null ||
+          this.pendingAction !== null)
+      ) {
         this.inspectedCoord = null;
+        this.inspectExpanded = false;
+        this.enemyInspection = null;
+        this.trapInspection = null;
         this.clearSelection(false);
         this.refreshInspector();
+        this.refreshContextBar();
       }
     });
     this.renderer.bindPointerEvents({
@@ -1762,6 +1938,12 @@ export class UiController {
       },
       onTileHover: (coord) => this.onTileHover(coord),
       onPointerActivity: () => this.sfx.unlock(),
+      onDragStart: (coord, localX, localY, pointerType) =>
+        this.handlePieceDragStart(coord, localX, localY, pointerType),
+      onDragMove: (localX, localY, hoverCoord, pointerType) =>
+        this.handlePieceDragMove(localX, localY, hoverCoord, pointerType),
+      onDragEnd: (startCoord, dropCoord, pointerType) =>
+        this.handlePieceDragEnd(startCoord, dropCoord, pointerType),
     });
 
     if (typeof ResizeObserver !== 'undefined') {
@@ -1895,6 +2077,136 @@ export class UiController {
     return sandboxCard;
   }
 
+  private buildCampaignProgressStrip(
+    act: 1 | 2 | 3,
+    currentRoomIndex: number,
+    isSecretCore: boolean,
+    roster: readonly RosterUnit[],
+    lostCount: number,
+    highlightCleared = false,
+  ): HTMLDivElement {
+    const strip = document.createElement('div');
+    strip.className = 'sucs-campaign-strip px-frame';
+
+    const rooms = getCampaignRoomsForAct(act);
+    const nodesRow = document.createElement('div');
+    nodesRow.className = 'sucs-campaign-nodes';
+
+    if (isSecretCore) {
+      const node = document.createElement('span');
+      node.className = 'sucs-map-node is-boss is-current';
+      node.textContent = '☠ 0x00_ÇEKİRDEK';
+      nodesRow.appendChild(node);
+    } else {
+      for (let i = 0; i < rooms.length; i++) {
+        if (i > 0) {
+          const conn = document.createElement('span');
+          conn.className = 'sucs-map-conn' + (i <= currentRoomIndex ? ' is-done' : '');
+          conn.textContent = '─';
+          nodesRow.appendChild(conn);
+        }
+        const rm = rooms[i]!;
+        const isDone = highlightCleared ? i <= currentRoomIndex : i < currentRoomIndex;
+        const isNext = highlightCleared && i === currentRoomIndex + 1;
+        const isCurrent = !highlightCleared && i === currentRoomIndex;
+        const node = document.createElement('span');
+        node.className =
+          'sucs-map-node' +
+          (isDone ? ' is-done' : '') +
+          (isCurrent || isNext ? ' is-current' : '') +
+          (rm.isBoss ? ' is-boss' : '');
+        node.title = `Oda ${i + 1}: ${rm.name}`;
+        node.textContent = isDone ? '✓' : rm.isBoss ? '☠' : isCurrent || isNext ? '●' : String(i + 1);
+        nodesRow.appendChild(node);
+      }
+    }
+
+    const meta = document.createElement('div');
+    meta.className = 'sucs-campaign-strip-meta';
+    meta.textContent = `PERDE ${act} · ${roster.length} HAYATTA${lostCount > 0 ? ` · ${lostCount} KAYIP` : ''}`;
+
+    strip.append(nodesRow, meta);
+    return strip;
+  }
+
+  private createRewardVisualEmblem(opts: {
+    unitType?: PieceType;
+    traits?: readonly TraitId[];
+    kind: 'UNIT' | 'MUTATE' | 'REPAIR' | 'PACT' | 'FACTION';
+    badgeText?: string;
+  }): HTMLDivElement {
+    const wrap = document.createElement('div');
+    wrap.className = `sucs-reward-visual is-${opts.kind.toLowerCase()}`;
+
+    const iconBox = document.createElement('div');
+    iconBox.className = 'sucs-reward-icon-box';
+    if (opts.unitType !== undefined) {
+      const sprite = createPieceIconCanvas(
+        opts.unitType,
+        'PLAYER',
+        44,
+        this.getActiveRenderTheme(),
+      );
+      if (sprite !== null) {
+        iconBox.appendChild(sprite);
+      }
+    } else {
+      const iconName: PixelIconName =
+        opts.kind === 'PACT'
+          ? 'skull'
+          : opts.kind === 'REPAIR'
+            ? 'shield'
+            : opts.kind === 'FACTION'
+              ? 'flag'
+              : 'alert';
+      iconBox.innerHTML = renderPixelIconSvg(iconName, 26);
+    }
+
+    const tagsCol = document.createElement('div');
+    tagsCol.className = 'sucs-reward-visual-tags';
+    if (opts.badgeText !== undefined) {
+      const badge = document.createElement('span');
+      badge.className = 'tfc-badge';
+      badge.textContent = opts.badgeText;
+      tagsCol.appendChild(badge);
+    }
+    if (opts.traits !== undefined && opts.traits.length > 0) {
+      for (let i = 0; i < opts.traits.length; i++) {
+        const tr = opts.traits[i]!;
+        const pill = document.createElement('span');
+        pill.className = 'tfc-badge';
+        pill.textContent = `+ ${TRAIT_INFO[tr].name}`;
+        tagsCol.appendChild(pill);
+      }
+    }
+
+    wrap.append(iconBox, tagsCol);
+    return wrap;
+  }
+
+  private createUnitPickerButton(
+    unit: RosterUnit,
+    onClick: () => void,
+    disabled: boolean,
+    extraClass = '',
+    prefix?: string,
+  ): HTMLButtonElement {
+    const btn = this.createButton('', onClick, `sucs-target-unit-btn ${extraClass}`.trim());
+    btn.disabled = disabled;
+    const icon = createPieceIconCanvas(unit.type, 'PLAYER', 28, this.getActiveRenderTheme());
+    if (icon !== null) {
+      btn.appendChild(icon);
+    }
+    const textWrap = document.createElement('span');
+    textWrap.className = 'sucs-target-unit-label';
+    textWrap.textContent = prefix !== undefined ? `${prefix}${formatRosterUnitLabel(unit)}` : formatRosterUnitLabel(unit);
+    const slotTag = document.createElement('span');
+    slotTag.className = 'sucs-target-unit-slots';
+    slotTag.textContent = `[${unit.traits.length}/${MAX_TRAITS_PER_PIECE}]`;
+    btn.append(textWrap, slotTag);
+    return btn;
+  }
+
   private renderCampaignRewardScreen(): void {
     if (this.campaign === null) {
       this.setScreen('MAIN_MENU');
@@ -1902,7 +2214,7 @@ export class UiController {
     }
 
     const run = this.campaign;
-    const act = run.act ?? 1;
+    const act = (run.act ?? 1) as 1 | 2 | 3;
     const clearedRoom = getCampaignRoomTemplate(run.roomIndex, act);
     const nextRoom = getCampaignRoomTemplate(run.roomIndex + 1, act);
 
@@ -1915,13 +2227,22 @@ export class UiController {
       `<h2>${clearedRoom.name} Temizlendi!</h2>` +
       `<p>Sıradaki oda: <strong>${nextRoom.name}</strong> (${FACTION_DEFINITIONS[nextRoom.enemyFaction].name}) · Aşağıdaki 3 karttan 1 ödül seç.</p>`;
 
+    const progressStrip = this.buildCampaignProgressStrip(
+      act,
+      run.roomIndex,
+      false,
+      run.roster,
+      run.lostUnits.length,
+      true,
+    );
+
     if (this.lastBattleNewlyLost.length > 0) {
       const lostWarn = document.createElement('div');
       lostWarn.className = 'tfc-status-banner is-error';
       lostWarn.textContent = `Bu savaşta kaybedilen birimler: ${this.lastBattleNewlyLost.map(formatRosterUnitLabel).join(', ')}`;
-      wrap.append(hero, lostWarn);
+      wrap.append(hero, progressStrip, lostWarn);
     } else {
-      wrap.appendChild(hero);
+      wrap.append(hero, progressStrip);
     }
 
     const grid = document.createElement('div');
@@ -1941,6 +2262,27 @@ export class UiController {
       body.style.flexDirection = 'column';
       body.style.gap = '6px';
 
+      const emblem = this.createRewardVisualEmblem({
+        unitType: card.addUnit?.type,
+        traits: card.addUnit?.traits ?? card.addTraits,
+        kind:
+          card.rarity === 'PACT'
+            ? 'PACT'
+            : card.addUnit !== undefined
+              ? 'UNIT'
+              : card.allowReviveOrShieldAll
+                ? 'REPAIR'
+                : 'MUTATE',
+        badgeText:
+          card.rarity === 'PACT'
+            ? 'KARANLIK PAZARLIK'
+            : card.addUnit !== undefined
+              ? PIECE_NAMES[card.addUnit.type].toUpperCase()
+              : card.allowReviveOrShieldAll
+                ? 'ONARIM / DİRİLTME'
+                : 'MUTASYON',
+      });
+
       const sub = document.createElement('div');
       sub.className = 'tfc-choice-subtitle';
       sub.textContent = card.subtitle;
@@ -1952,7 +2294,7 @@ export class UiController {
       const desc = document.createElement('p');
       desc.textContent = card.description;
 
-      body.append(sub, h3, desc);
+      body.append(emblem, sub, h3, desc);
 
       const needsTarget =
         (card.addTraits !== undefined && card.addTraits.length > 0) ||
@@ -1987,7 +2329,7 @@ export class UiController {
       if (activeCard.addTraits !== undefined && activeCard.addTraits.length > 0) {
         const heading = document.createElement('div');
         heading.className = 'tfc-inspect-heading';
-        heading.textContent = `Mutasyon (${activeCard.addTraits.join(' + ')}) uygulanacak taşı seç:`;
+        heading.textContent = `Mutasyon (${activeCard.addTraits.map((t) => TRAIT_INFO[t].name).join(' + ')}) uygulanacak taşı seç:`;
         targetPanel.appendChild(heading);
 
         const btnGroup = document.createElement('div');
@@ -2000,10 +2342,11 @@ export class UiController {
             unit.traits.length < MAX_TRAITS_PER_PIECE &&
             activeCard.addTraits.some((t) => !unit.traits.includes(t));
           if (canReceive) eligibleCount++;
-          const uBtn = this.createButton(formatRosterUnitLabel(unit), () => {
-            this.confirmCampaignReward(activeCard, { targetUnitId: unit.id });
-          });
-          uBtn.disabled = !canReceive;
+          const uBtn = this.createUnitPickerButton(
+            unit,
+            () => this.confirmCampaignReward(activeCard, { targetUnitId: unit.id }),
+            !canReceive,
+          );
           btnGroup.appendChild(uBtn);
         }
 
@@ -2024,20 +2367,22 @@ export class UiController {
         btnGroup.className = 'tfc-btn-group';
         for (let i = 0; i < run.lostUnits.length; i++) {
           const lost = run.lostUnits[i]!;
-          const revBtn = this.createButton(
-            `Dirilt: ${formatRosterUnitLabel(lost)}`,
+          const revBtn = this.createUnitPickerButton(
+            lost,
             () =>
               this.confirmCampaignReward(activeCard, {
                 repairChoice: 'REVIVE',
                 targetUnitId: lost.id,
               }),
+            false,
             'is-primary',
+            'Dirilt: ',
           );
           btnGroup.appendChild(revBtn);
         }
 
         const shieldBtn = this.createButton(
-          'Tüm Orduya Sonraki Savaş İçin SHIELDED Ver',
+          'Tüm Orduya Sonraki Savaş İçin Zırhlı (Kalkan) Ver',
           () => this.confirmCampaignReward(activeCard, { repairChoice: 'SHIELD_ALL' }),
           'is-gold',
         );
@@ -2322,6 +2667,12 @@ export class UiController {
         this.uiPrefs.crtThemeEnabled = next.crtThemeEnabled;
         this.uiPrefs.calmScreen = next.calmScreen;
         this.uiPrefs.showLethalWarnings = next.showLethalWarnings;
+        if (next.confirmAllMoves !== undefined) {
+          this.uiPrefs.confirmAllMoves = next.confirmAllMoves;
+        }
+        if (next.hapticsEnabled !== undefined) {
+          this.uiPrefs.hapticsEnabled = next.hapticsEnabled;
+        }
         this.calmScreen = next.calmScreen;
 
         this.sfx.setMuted(!this.settings.soundEnabled);
@@ -2655,7 +3006,9 @@ export class UiController {
 
     const map = this.skirmishDeployMap;
     const stage = document.createElement('main');
-    stage.className = 'sucs-stage';
+    stage.className = 'sucs-stage sucs-stage-deploy';
+    this.stageEl = stage;
+    stage.classList.toggle('is-portrait-stage', this.isPortraitStageViewport());
 
     this.canvasWrapEl = document.createElement('div');
     this.canvasWrapEl.className = 'sucs-stage-canvas-wrap';
@@ -2671,10 +3024,10 @@ export class UiController {
     const hudTl = document.createElement('div');
     hudTl.className = 'sucs-hud-tl';
     const topLeftRow = document.createElement('div');
-    topLeftRow.className = 'sucs-icon-bar';
+    topLeftRow.className = 'sucs-icon-bar sucs-deploy-tl-row';
     const menuBtn = this.createButton('← Menü', () => this.setScreen('MAIN_MENU'));
     const roundChip = document.createElement('div');
-    roundChip.className = 'px-chip';
+    roundChip.className = 'px-chip sucs-round-chip';
     roundChip.textContent = `${ctx.isLocal2P ? `${this.getHotseatSideLabel(ctx.side)} · ` : ''}EL ${ctx.roundIndex + 1}/3 · ${map.name}`;
     topLeftRow.append(menuBtn, roundChip);
     hudTl.appendChild(topLeftRow);
@@ -2700,16 +3053,20 @@ export class UiController {
       this.sfx.play('menuClick');
       this.setDeployDrawerOpen(!this.deployDrawerOpen);
       this.syncDeployCanvasSize();
+      if (typeof window !== 'undefined') {
+        window.requestAnimationFrame(() => this.syncDeployCanvasSize());
+      }
     });
     this.hudMuteBtnEl = this.createPixelIconButton('soundOn', 'Ses Aç / Kapat [M]', () =>
       this.toggleMute(),
     );
     hudTr.append(this.deployToggleBtnEl, this.hudMuteBtnEl);
 
-    // Yüzen Sağ Ordu Kurucu Çekmecesi
+    // Yüzen Sağ Ordu Kurucu Çekmecesi (Mobilde altta yarım çekmece)
     const sidebar = document.createElement('aside');
     sidebar.className = 'sucs-deploy-drawer px-frame';
     sidebar.style.display = this.deployDrawerOpen ? 'flex' : 'none';
+    stage.classList.toggle('is-deploy-open', this.deployDrawerOpen);
     this.deployDrawerEl = sidebar;
     this.renderSkirmishDeploySidebar(sidebar);
 
@@ -2751,7 +3108,7 @@ export class UiController {
 
     // Sağ-Alt: YouTube Tarzı Tam Ekran
     const hudBr = document.createElement('div');
-    hudBr.className = 'sucs-hud-br';
+    hudBr.className = 'sucs-hud-br sucs-deploy-br';
     this.hudFsBtnEl = this.createPixelIconButton(
       this.fullscreen?.isFullscreen() ? 'fullscreenExit' : 'fullscreenEnter',
       'Tam Ekran [F]',
@@ -2850,20 +3207,24 @@ export class UiController {
     if (this.renderer === null || this.canvasWrapEl === null || this.skirmishDeployMap === null) {
       return;
     }
+    const portrait = this.isPortraitStageViewport();
+    this.stageEl?.classList.toggle('is-portrait-stage', portrait);
+    this.stageEl?.classList.toggle('is-deploy-open', this.deployDrawerOpen);
     const { width, height } = this.skirmishDeployMap;
     const rect = this.canvasWrapEl.getBoundingClientRect();
     const cssW = Math.max(240, rect.width || (typeof window !== 'undefined' ? window.innerWidth : 640));
     const cssH = Math.max(
-      240,
+      180,
       rect.height || (typeof window !== 'undefined' ? window.innerHeight : Math.round((cssW * height) / width)),
     );
     const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
-    const rightReserve = this.deployDrawerOpen && cssW >= 900 ? 364 : 8;
+    const rightReserve = !portrait && this.deployDrawerOpen && cssW >= 900 ? 364 : portrait ? 2 : 8;
     this.renderer.resize(cssW, cssH, dpr, {
-      top: 44,
-      bottom: 48,
-      left: 8,
+      top: portrait ? 2 : 44,
+      bottom: portrait ? 2 : 48,
+      left: portrait ? 2 : 8,
       right: rightReserve,
+      compactSubSteps: portrait || cssW < 720,
     });
     const pxUnit = Math.max(2, Math.min(4, Math.round(this.renderer.getLayout().tileSize / 32)));
     this.root.style.setProperty('--px', `${pxUnit}px`);
@@ -2981,6 +3342,22 @@ export class UiController {
     if (ctx === null || this.skirmishDeployMap === null || this.skirmish === null) return;
     const map = this.skirmishDeployMap;
     sidebarEl.innerHTML = '';
+
+    // Dikey/Mobil yarım çekmece üst tutamacı & Tahtayı Genişlet kontrolü
+    const drawerBar = document.createElement('div');
+    drawerBar.className = 'sucs-deploy-drawer-bar';
+    const drawerBarTitle = document.createElement('span');
+    drawerBarTitle.textContent = ctx.roundIndex === 0 ? 'ORDU KURUCU (20P)' : 'ORDU LİSTESİ';
+    const collapseBtn = this.createButton('Tahtayı Gör ▾', () => {
+      this.setDeployDrawerOpen(false);
+      this.syncDeployCanvasSize();
+      if (typeof window !== 'undefined') {
+        window.requestAnimationFrame(() => this.syncDeployCanvasSize());
+      }
+    });
+    collapseBtn.classList.add('sucs-drawer-collapse-btn');
+    drawerBar.append(drawerBarTitle, collapseBtn);
+    sidebarEl.appendChild(drawerBar);
 
     const localWins = ctx.side === 'PLAYER' ? ctx.playerWins : ctx.enemyWins;
     const remoteWins = ctx.side === 'PLAYER' ? ctx.enemyWins : ctx.playerWins;
@@ -3336,6 +3713,27 @@ export class UiController {
       body.style.flexDirection = 'column';
       body.style.gap = '6px';
 
+      const emblem = this.createRewardVisualEmblem({
+        unitType: card.addUnit?.type,
+        traits:
+          card.addUnit?.traits ??
+          (card.addTraitToAllOrTarget !== undefined ? [card.addTraitToAllOrTarget.trait] : undefined),
+        kind:
+          card.addUnit !== undefined
+            ? 'UNIT'
+            : card.grantFaction !== undefined
+              ? 'FACTION'
+              : 'MUTATE',
+        badgeText:
+          card.addUnit !== undefined
+            ? PIECE_NAMES[card.addUnit.type].toUpperCase()
+            : card.grantFaction !== undefined
+              ? 'FRAKSİYON'
+              : card.addTraitToAllOrTarget?.targetMode === 'ALL_PAWNS'
+                ? 'TÜM PİYONLAR'
+                : 'MUTASYON',
+      });
+
       const sub = document.createElement('div');
       sub.className = 'tfc-choice-subtitle';
       sub.textContent = card.pool === 'RARE' ? 'Nadir / Epik Kart' : 'Standart Kart';
@@ -3346,7 +3744,7 @@ export class UiController {
       const desc = document.createElement('p');
       desc.textContent = card.description;
 
-      body.append(sub, h3, desc);
+      body.append(emblem, sub, h3, desc);
 
       const needsTarget = card.addTraitToAllOrTarget?.targetMode === 'PICK_UNIT';
       const btn = this.createButton(
@@ -3382,7 +3780,7 @@ export class UiController {
       panel.className = 'tfc-target-panel';
       const heading = document.createElement('div');
       heading.className = 'tfc-inspect-heading';
-      heading.textContent = `${trait} eklenecek taşı seç:`;
+      heading.textContent = `${TRAIT_INFO[trait].name} eklenecek taşı seç:`;
       panel.appendChild(heading);
 
       const btnGroup = document.createElement('div');
@@ -3390,10 +3788,11 @@ export class UiController {
       for (let i = 0; i < localRoster.length; i++) {
         const u = localRoster[i]!;
         const eligible = !u.traits.includes(trait) && u.traits.length < MAX_TRAITS_PER_PIECE;
-        const uBtn = this.createButton(formatRosterUnitLabel(u), () =>
-          this.confirmSkirmishDraftPick(activeCard, u.id),
+        const uBtn = this.createUnitPickerButton(
+          u,
+          () => this.confirmSkirmishDraftPick(activeCard, u.id),
+          !eligible,
         );
-        uBtn.disabled = !eligible;
         btnGroup.appendChild(uBtn);
       }
       panel.appendChild(btnGroup);
@@ -3617,10 +4016,12 @@ export class UiController {
 
   private syncCanvasSize(): void {
     if (this.renderer === null || this.canvasWrapEl === null) return;
+    const portrait = this.isPortraitStageViewport();
+    this.stageEl?.classList.toggle('is-portrait-stage', portrait);
     const rect = this.canvasWrapEl.getBoundingClientRect();
     const cssW = Math.max(240, rect.width || (typeof window !== 'undefined' ? window.innerWidth : 640));
     const cssH = Math.max(
-      240,
+      180,
       rect.height ||
         (typeof window !== 'undefined'
           ? window.innerHeight
@@ -3629,10 +4030,11 @@ export class UiController {
     const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
     const compact = cssH < 640 || cssW < 720;
     this.renderer.resize(cssW, cssH, dpr, {
-      top: compact ? 42 : 36,
-      bottom: compact ? 46 : 40,
-      left: 6,
-      right: 6,
+      top: portrait ? 2 : compact ? 42 : 36,
+      bottom: portrait ? 2 : compact ? 46 : 40,
+      left: portrait ? 2 : 6,
+      right: portrait ? 2 : 6,
+      compactSubSteps: portrait || cssW < 720,
     });
     const pxUnit = Math.max(2, Math.min(4, Math.round(this.renderer.getLayout().tileSize / 32)));
     this.root.style.setProperty('--px', `${pxUnit}px`);
@@ -3653,8 +4055,15 @@ export class UiController {
           inspectedCoord: this.inspectedCoord,
           hoveredCoord: this.hoveredCoord,
           legalMoves: this.legalMoves,
+          legalMovesMeta: this.legalMovesMeta,
           legalAbilities: this.legalAbilities,
           activeAbility: this.activeAbility,
+          pendingAction: this.pendingAction,
+          hoverConsequence: this.hoverConsequence,
+          enemyInspection: this.enemyInspection,
+          trapInspection: this.trapInspection,
+          moralLinks: this.moralLinks,
+          dragVisual: this.dragVisual,
           intentArrows: this.cachedIntentArrows,
           showIntentArrows: this.settings.showIntentArrows,
           lastVisibleMove: this.lastVisibleMove,
@@ -3677,31 +4086,230 @@ export class UiController {
     this.rafId = requestAnimationFrame(tick);
   }
 
+  private checkContextualTip(visible: VisibleState, selectedPiece: Piece | null): void {
+    if (this.hudNotify === null) return;
+    const tip = detectContextualFirstTip({
+      visible,
+      selectedPiece,
+      inspectedCoord: this.inspectedCoord,
+      seenTips: this.uiPrefs.seenTips,
+    });
+    if (tip === null) return;
+    this.uiPrefs.seenTips = [...this.uiPrefs.seenTips, tip.id];
+    saveUiPrefs(this.uiPrefs);
+    this.hudNotify.pushToast({
+      title: tip.title,
+      text: tip.text,
+      tone: 'crt',
+      icon: 'codex',
+      durationMs: 5600,
+    });
+  }
+
+  private executePendingPreview(selectedPiece: Piece, preview: ActionConsequencePreview): void {
+    this.pendingAction = null;
+    this.hoverConsequence = null;
+    this.dragVisual = null;
+    this.refreshContextBar();
+    if (preview.kind === 'MOVE') {
+      this.dispatchAction({
+        type: 'MOVE',
+        pieceId: selectedPiece.id,
+        to: preview.targetCoord,
+      });
+    } else {
+      this.dispatchAction({
+        type: 'USE_ABILITY',
+        pieceId: selectedPiece.id,
+        ability: preview.kind,
+        target: preview.targetCoord,
+      });
+    }
+  }
+
+  private confirmActivePendingAction(): void {
+    if (this.pendingAction === null || this.selectedCoord === null) return;
+    const visible = this.getCurrentVisibleState();
+    const selectedPiece = getPieceAt(visible.pieces, this.selectedCoord);
+    if (selectedPiece === undefined) {
+      this.pendingAction = null;
+      this.refreshContextBar();
+      return;
+    }
+    this.executePendingPreview(selectedPiece, this.pendingAction);
+  }
+
+  private handleCandidateTarget(
+    visible: VisibleState,
+    selectedPiece: Piece,
+    coord: Coord,
+  ): boolean {
+    const preview = computeActionConsequencePreview({
+      visible,
+      selectedPiece,
+      targetCoord: coord,
+      legalMoves: this.legalMoves,
+      legalMovesMeta: this.legalMovesMeta,
+      legalAbilities: this.legalAbilities,
+      activeAbility: this.activeAbility,
+      confirmAllMoves: this.uiPrefs.confirmAllMoves,
+    });
+    if (preview === null) return false;
+
+    if (
+      this.pendingAction !== null &&
+      coordEquals(this.pendingAction.targetCoord, coord) &&
+      this.pendingAction.kind === preview.kind
+    ) {
+      this.executePendingPreview(selectedPiece, preview);
+      return true;
+    }
+
+    if (preview.needsConfirm) {
+      this.pendingAction = preview;
+      this.hoverConsequence = null;
+      this.sfx.play('uiSelect');
+      this.triggerHaptic(preview.severity === 'danger' ? [16, 20, 16] : 10);
+      this.refreshContextBar();
+      this.refreshInspector();
+      return true;
+    }
+
+    this.executePendingPreview(selectedPiece, preview);
+    return true;
+  }
+
+  private handlePieceDragStart(
+    coord: Coord,
+    localX: number,
+    localY: number,
+    pointerType: string,
+  ): boolean {
+    if (this.state.winner !== null) return false;
+    if (this.isEnemyAiControlled() && this.state.turn === 'ENEMY') return false;
+    if (this.isHotseatWaitingNext()) return false;
+    if (this.fxQueue.hasActiveSteps()) return false;
+
+    const visible = this.getCurrentVisibleState();
+    const piece = getPieceAt(visible.pieces, coord);
+    if (
+      piece === undefined ||
+      piece.side !== this.state.turn ||
+      piece.side !== this.getLocalControlledSide() ||
+      piece.frozenTurns > 0
+    ) {
+      return false;
+    }
+    if (this.state.bonusMovePieceId !== null && piece.id !== this.state.bonusMovePieceId) {
+      return false;
+    }
+
+    this.closeFloatingDrawers();
+    this.selectedCoord = { x: coord.x, y: coord.y };
+    this.inspectedCoord = { x: coord.x, y: coord.y };
+    this.activeAbility = null;
+    this.recomputeSelectionTargets(visible, piece);
+    this.dragVisual = {
+      piece,
+      localX,
+      localY,
+      isTouch: pointerType === 'touch',
+    };
+    this.sfx.play('uiSelect');
+    this.triggerHaptic(10);
+    this.checkContextualTip(visible, piece);
+    this.refreshUi();
+    return true;
+  }
+
+  private handlePieceDragMove(
+    localX: number,
+    localY: number,
+    hoverCoord: Coord | null,
+    pointerType: string,
+  ): void {
+    if (this.dragVisual === null) return;
+    this.dragVisual = {
+      ...this.dragVisual,
+      localX,
+      localY,
+      isTouch: pointerType === 'touch',
+    };
+    this.hoveredCoord = hoverCoord;
+    if (hoverCoord !== null && this.selectedCoord !== null) {
+      const visible = this.getCurrentVisibleState();
+      const selectedPiece = getPieceAt(visible.pieces, this.selectedCoord);
+      this.hoverConsequence =
+        selectedPiece !== undefined
+          ? computeActionConsequencePreview({
+              visible,
+              selectedPiece,
+              targetCoord: hoverCoord,
+              legalMoves: this.legalMoves,
+              legalMovesMeta: this.legalMovesMeta,
+              legalAbilities: this.legalAbilities,
+              activeAbility: this.activeAbility,
+              confirmAllMoves: this.uiPrefs.confirmAllMoves,
+            })
+          : null;
+    } else {
+      this.hoverConsequence = null;
+    }
+    this.refreshContextBar();
+  }
+
+  private handlePieceDragEnd(
+    startCoord: Coord,
+    dropCoord: Coord | null,
+    _pointerType: string,
+  ): void {
+    this.dragVisual = null;
+    this.hoverConsequence = null;
+    if (
+      dropCoord !== null &&
+      !coordEquals(startCoord, dropCoord) &&
+      this.selectedCoord !== null
+    ) {
+      const visible = this.getCurrentVisibleState();
+      const selectedPiece = getPieceAt(visible.pieces, this.selectedCoord);
+      if (selectedPiece !== undefined) {
+        this.handleCandidateTarget(visible, selectedPiece, dropCoord);
+      }
+    }
+    this.refreshContextBar();
+  }
+
   private onTileHover(coord: Coord | null): void {
     this.hoveredCoord = coord;
-    if (this.inspectedCoord === null && this.isBoardScreen()) {
+    if (!this.isBoardScreen()) return;
+    if (this.inspectedCoord === null) {
       this.refreshInspector();
     }
 
-    if (coord !== null && this.selectedCoord !== null && this.activeAbility === null) {
-      const move = this.legalMoves.find((m) => coordEquals(m.to, coord));
-      if (move !== undefined && move.isHazardous) {
-        this.setStatus(
-          move.resolution.fellInPit
-            ? 'TEHLİKE: Bu hamle taşını buzdan kaydırıp ÇUKURA düşürecek!'
-            : 'TEHLİKE: Bu hamle taşını YANAN KARE üzerinde bitirecek!',
-          'warn',
-        );
-      } else if (move !== undefined && move.resolution.slid) {
-        const dest = move.resolution.finalPos;
-        this.setStatus(
-          dest !== null
-            ? `Buz kayması önizlemesi → ${formatCoord(dest, this.state.height)}`
-            : 'Buz kayması önizlemesi',
-          'normal',
-        );
+    const visible = this.getCurrentVisibleState();
+    if (coord !== null && this.selectedCoord !== null) {
+      const selectedPiece = getPieceAt(visible.pieces, this.selectedCoord);
+      this.hoverConsequence =
+        selectedPiece !== undefined
+          ? computeActionConsequencePreview({
+              visible,
+              selectedPiece,
+              targetCoord: coord,
+              legalMoves: this.legalMoves,
+              legalMovesMeta: this.legalMovesMeta,
+              legalAbilities: this.legalAbilities,
+              activeAbility: this.activeAbility,
+              confirmAllMoves: this.uiPrefs.confirmAllMoves,
+            })
+          : null;
+    } else {
+      this.hoverConsequence = null;
+      if (this.inspectedCoord === null) {
+        this.trapInspection =
+          coord !== null ? computeTrapInspectionPreview(visible, coord) : null;
       }
     }
+    this.refreshContextBar();
   }
 
   private onTileTap(coord: Coord): void {
@@ -3716,14 +4324,29 @@ export class UiController {
     }
 
     this.inspectedCoord = { x: coord.x, y: coord.y };
+    this.inspectExpanded = false;
+
+    const visible = this.getCurrentVisibleState();
+    const clickedPiece = getPieceAt(visible.pieces, coord);
+    this.trapInspection = computeTrapInspectionPreview(visible, coord);
 
     if (this.state.winner !== null) {
+      this.enemyInspection =
+        clickedPiece !== undefined && clickedPiece.side !== this.getLocalControlledSide()
+          ? computeEnemyInspectionPreview(visible, clickedPiece)
+          : null;
       this.refreshInspector();
+      this.refreshContextBar();
       return;
     }
 
     if (this.isEnemyAiControlled() && this.state.turn === 'ENEMY') {
+      this.enemyInspection =
+        clickedPiece !== undefined && clickedPiece.side === 'ENEMY'
+          ? computeEnemyInspectionPreview(visible, clickedPiece)
+          : null;
       this.refreshInspector();
+      this.refreshContextBar();
       return;
     }
 
@@ -3736,50 +4359,20 @@ export class UiController {
       return;
     }
 
-    const visible = this.getCurrentVisibleState();
-    const clickedPiece = getPieceAt(visible.pieces, coord);
-
     if (this.selectedCoord !== null) {
       const selectedPiece = getPieceAt(visible.pieces, this.selectedCoord);
 
       if (selectedPiece !== undefined) {
-        if (this.activeAbility !== null) {
-          const abilityMatch = this.legalAbilities.find(
-            (a) => a.ability === this.activeAbility && coordEquals(a.target, coord),
-          );
-          if (abilityMatch !== undefined) {
-            this.dispatchAction({
-              type: 'USE_ABILITY',
-              pieceId: selectedPiece.id,
-              ability: abilityMatch.ability,
-              target: abilityMatch.target,
-            });
-            return;
-          }
-        } else {
-          const moveMatch = this.legalMoves.find((m) => coordEquals(m.to, coord));
-          if (moveMatch !== undefined) {
-            this.dispatchAction({
-              type: 'MOVE',
-              pieceId: selectedPiece.id,
-              to: moveMatch.to,
-            });
-            return;
-          }
-
-          const directAbility = this.legalAbilities.find((a) => coordEquals(a.target, coord));
-          if (directAbility !== undefined) {
-            this.dispatchAction({
-              type: 'USE_ABILITY',
-              pieceId: selectedPiece.id,
-              ability: directAbility.ability,
-              target: directAbility.target,
-            });
-            return;
-          }
+        if (this.handleCandidateTarget(visible, selectedPiece, coord)) {
+          return;
         }
 
         if (coordEquals(this.selectedCoord, coord)) {
+          if (this.pendingAction !== null) {
+            this.pendingAction = null;
+            this.refreshContextBar();
+            return;
+          }
           this.clearSelection(false);
           this.refreshInspector();
           return;
@@ -3808,10 +4401,7 @@ export class UiController {
           `${PIECE_NAMES[clickedPiece.type]} ${clickedPiece.frozenTurns} tur donmuş; hareket edemez.`,
           'warn',
         );
-        this.selectedCoord = null;
-        this.activeAbility = null;
-        this.legalMoves = [];
-        this.legalAbilities = [];
+        this.clearSelection(false);
         this.refreshUi();
         return;
       }
@@ -3820,6 +4410,8 @@ export class UiController {
       this.activeAbility = null;
       this.recomputeSelectionTargets(visible, clickedPiece);
       this.sfx.play('uiSelect');
+      this.triggerHaptic(10);
+      this.checkContextualTip(visible, clickedPiece);
       this.setStatus(
         `${PIECE_NAMES[clickedPiece.type]} seçildi (${this.legalMoves.length} hamle, ${this.legalAbilities.length} yetenek).`,
         'normal',
@@ -3831,13 +4423,23 @@ export class UiController {
     this.selectedCoord = null;
     this.activeAbility = null;
     this.legalMoves = [];
+    this.legalMovesMeta = [];
     this.legalAbilities = [];
+    this.pendingAction = null;
+    this.hoverConsequence = null;
+    this.moralLinks = null;
 
     if (clickedPiece !== undefined && clickedPiece.side !== this.state.turn) {
+      this.enemyInspection = computeEnemyInspectionPreview(visible, clickedPiece);
+      this.sfx.play('uiSelect');
+      this.triggerHaptic(8);
       this.setStatus(
-        `${PIECE_NAMES[clickedPiece.type]} inceleniyor. Sıra ${this.state.turn === 'PLAYER' ? 'OYUNCU' : 'DÜŞMAN'} tarafında.`,
+        `${PIECE_NAMES[clickedPiece.type]} menzili: ${this.enemyInspection.attackCoords.length} saldırı karesi · Görüş ${this.enemyInspection.visionRadius}`,
         'normal',
       );
+    } else {
+      this.enemyInspection = null;
+      this.checkContextualTip(visible, null);
     }
 
     this.refreshUi();
@@ -3845,7 +4447,18 @@ export class UiController {
 
   private recomputeSelectionTargets(visible: VisibleState, piece: Piece): void {
     this.legalMoves = getLegalMoves(visible, piece, visible.bonusMovePieceId);
+    this.legalMovesMeta = buildLegalMovesMeta(
+      visible,
+      piece,
+      this.legalMoves,
+      visible.fog,
+      visible.turnNumber,
+    );
     this.legalAbilities = getLegalAbilities(visible, piece, visible.bonusMovePieceId);
+    this.moralLinks = computeMoralProtectionLinks(visible, piece);
+    this.enemyInspection = null;
+    this.pendingAction = null;
+    this.hoverConsequence = null;
   }
 
   private dispatchAction(action: GameAction, fromAi = false): void {
@@ -3870,6 +4483,18 @@ export class UiController {
     }
 
     this.state = result.nextState;
+    if (this.activeBattleKind === 'CAMPAIGN' && !fromAi && prevSnapshot.turn === 'PLAYER') {
+      const prevPlayerView = getVisibleState(prevSnapshot, 'PLAYER');
+      const nextPlayerView = getVisibleState(this.state, 'PLAYER');
+      if (didActionRevealNewEnemyInfo(prevPlayerView, nextPlayerView, 'PLAYER')) {
+        this.campaignUndoEntry = null;
+        this.campaignUndoBlockReason = 'Yeni düşman açığa çıktı — bu hamle geri alınamaz.';
+      } else if (this.campaignRoomUndoLeft > 0) {
+        this.campaignUndoEntry = { state: prevSnapshot, aiMemory: prevMemory };
+        this.campaignUndoBlockReason = '';
+      }
+    }
+
     if (this.campaign !== null && this.activeBattleKind === 'CAMPAIGN') {
       this.campaign.currentBattle = this.state;
       this.persistState();
@@ -3885,6 +4510,32 @@ export class UiController {
 
     const nextView = this.getCurrentVisibleState();
     const uiEvents: GameEvent[] = result.events.slice();
+
+    // Haptic tactile feedback (only when enabled and not calmScreen)
+    if (
+      uiEvents.some(
+        (e) =>
+          e.type === 'GAS_CHAIN_DETONATED' ||
+          e.type === 'PIECE_BREAKDOWN' ||
+          e.type === 'PIECE_DISOBEYED' ||
+          e.type === 'MATCH_ENDED',
+      )
+    ) {
+      this.triggerHaptic(36);
+    } else if (
+      uiEvents.some(
+        (e) =>
+          e.type === 'PIECE_CAPTURED' ||
+          e.type === 'SHIELD_BROKEN' ||
+          e.type === 'WALL_DESTROYED' ||
+          e.type === 'PIECE_FELL_IN_PIT' ||
+          e.type === 'PIECE_SKEWERED',
+      )
+    ) {
+      this.triggerHaptic([14, 24, 14]);
+    } else if (!fromAi) {
+      this.triggerHaptic(10);
+    }
 
     // Detect PANIC hallucinations dispelled when revealed empty in fog
     const prevHallucinations = prevView.hallucinationSilhouettes ?? [];
@@ -4014,6 +4665,7 @@ export class UiController {
     this.activeAbility = null;
     this.legalMoves = [];
     this.legalAbilities = [];
+    this.resetTransientOverlays();
 
     if (this.state.winner !== null) {
       if (this.activeBattleKind === 'LOCAL_2P') {
@@ -4116,6 +4768,7 @@ export class UiController {
 
   private cancelAiTimer(): void {
     this.aiRunEpoch++;
+    this.aiThinking = false;
     this.aiRunner.cancelPending();
     if (this.aiTimerId !== null) {
       window.clearTimeout(this.aiTimerId);
@@ -4168,13 +4821,19 @@ export class UiController {
     const prof = AI_DIFFICULTY_PROFILES[this.aiDifficulty];
     const rngSnap = this.state.rngState;
     const memSnap = this.aiMemory;
+    this.aiThinking = true;
     this.setStatus(`${prof.name} (${prof.badge}) düşünüyor...`, 'normal');
+    this.refreshTopBar();
+    this.refreshAbilityBar();
 
     void this.aiRunner
       .run(enemyVisible, memSnap, this.aiDifficulty, rngSnap, 'ENEMY')
       .then((decision) => {
         if (epoch !== this.aiRunEpoch) return;
+        this.aiThinking = false;
         if (!this.isEnemyAiControlled() || this.state.winner !== null || this.state.turn !== 'ENEMY') {
+          this.refreshTopBar();
+          this.refreshAbilityBar();
           return;
         }
         this.aiMemory = decision.memory;
@@ -4184,6 +4843,53 @@ export class UiController {
         );
         this.dispatchAction(decision.action, true);
       });
+  }
+
+  private undoCampaignAction(): void {
+    if (this.activeBattleKind !== 'CAMPAIGN' || this.aiThinking) return;
+    if (this.campaignRoomUndoLeft <= 0) {
+      this.sfx.play('uiInvalid');
+      this.setStatus('Bu odadaki 1× geri alma hakkını zaten kullandın.', 'warn');
+      return;
+    }
+    if (this.campaignUndoEntry === null) {
+      this.sfx.play('uiInvalid');
+      this.setStatus(
+        this.campaignUndoBlockReason || 'Geri alınabilecek hamle yok.',
+        'warn',
+      );
+      return;
+    }
+
+    this.cancelAiTimer();
+    this.fxQueue.skipAll();
+    const prev = this.campaignUndoEntry;
+    this.state = prev.state;
+    this.aiMemory = prev.aiMemory;
+    this.campaignRoomUndoLeft = 0;
+    this.campaignUndoEntry = null;
+    this.campaignUndoBlockReason = '';
+    if (this.campaign !== null) {
+      this.campaign.currentBattle = this.state;
+      this.persistState();
+    }
+    this.lastVisibleMove = null;
+    this.selectedCoord = null;
+    this.activeAbility = null;
+    this.legalMoves = [];
+    this.legalAbilities = [];
+    this.resetTransientOverlays();
+    this.sfx.play('uiSelect');
+    this.triggerHaptic(12);
+    this.pushLog(`1× Taktik Geri Alma kullanıldı → Tur #${this.state.turnNumber}`);
+    this.hudNotify?.pushToast({
+      title: '1× TAKTİK GERİ ALMA',
+      text: 'Son hamle geri alındı. Bu odada başka geri alma hakkın kalmadı.',
+      tone: 'player',
+      icon: 'alert',
+      durationMs: 3600,
+    });
+    this.refreshUi();
   }
 
   private undoLastAction(): void {
@@ -4204,6 +4910,7 @@ export class UiController {
     this.activeAbility = null;
     this.legalMoves = [];
     this.legalAbilities = [];
+    this.resetTransientOverlays();
     this.sfx.play('uiSelect');
     this.pushLog(`Geri alındı → Tur #${this.state.turnNumber}`);
     this.setStatus('Son aksiyon geri alındı.', 'normal');
@@ -4224,6 +4931,8 @@ export class UiController {
     this.activeAbility = null;
     this.legalMoves = [];
     this.legalAbilities = [];
+    this.resetTransientOverlays();
+    this.lastKingCheckTurn = -1;
     this.eventLog = [];
     this.pushLog(`Senaryo yüklendi: ${preset.name}`);
     this.setStatus('Senaryo sıfırlandı. Bir taş seçerek başla.', 'normal');
@@ -4323,6 +5032,8 @@ export class UiController {
     this.activeAbility = null;
     this.recomputeSelectionTargets(visible, picked);
     this.sfx.play('uiSelect');
+    this.triggerHaptic(10);
+    this.checkContextualTip(visible, picked);
     this.setStatus(
       `${PIECE_NAMES[picked.type]} seçildi (${this.legalMoves.length} hamle, ${this.legalAbilities.length} yetenek).`,
       'normal',
@@ -4382,6 +5093,7 @@ export class UiController {
     this.activeAbility = null;
     this.legalMoves = [];
     this.legalAbilities = [];
+    this.resetTransientOverlays();
     if (announce) {
       this.setStatus('Seçim iptal edildi.', 'normal');
     }
@@ -4565,6 +5277,7 @@ export class UiController {
     this.recomputeThreatCoords();
     this.refreshTopBar();
     if (!this.isBoardScreen()) return;
+    this.checkKingThreatAlert();
     this.refreshStressMeter();
     this.refreshPostBattleCta();
     this.refreshAbilityBar();
@@ -4575,6 +5288,25 @@ export class UiController {
     }
     this.refreshInspector();
     this.refreshEventLog();
+  }
+
+  private checkKingThreatAlert(): void {
+    if (this.state.winner !== null || this.state.turn !== 'PLAYER') return;
+    if (this.lastKingCheckTurn === this.state.turnNumber) return;
+    const playerKing = this.state.pieces.find((p) => p.side === 'PLAYER' && p.type === 'KING');
+    if (playerKing === undefined) return;
+    const threatened = this.cachedThreatCoords.some((c) => coordEquals(c, playerKing.pos));
+    if (!threatened) return;
+    this.lastKingCheckTurn = this.state.turnNumber;
+    this.sfx.play('alert');
+    this.triggerHaptic([24, 30, 24]);
+    this.hudNotify?.pushToast({
+      title: 'ŞAH TEHDİT ALTINDA!',
+      text: 'Şahın görünür bir düşmanın saldırı menzilinde — hemen güvenliğe al veya tehdidi kes!',
+      tone: 'enemy',
+      icon: 'alert',
+      durationMs: 3800,
+    });
   }
 
   private refreshStressMeter(): void {
@@ -4704,7 +5436,10 @@ export class UiController {
       } else {
         const isPlayer = this.state.turn === 'PLAYER';
         turnClass = isPlayer ? 'is-player' : 'is-enemy';
-        turnText = `T${this.state.turnNumber} · ${isPlayer ? 'OYUNCU' : 'DÜŞMAN'}`;
+        turnText =
+          !isPlayer && this.aiThinking
+            ? `T${this.state.turnNumber} · DÜŞMAN HESAPLIYOR...`
+            : `T${this.state.turnNumber} · ${isPlayer ? 'OYUNCU' : 'DÜŞMAN'}`;
       }
       this.turnPillEl.style.display = 'inline-flex';
       this.turnPillEl.className = `tfc-turn-pill ${turnClass}`;
@@ -4714,7 +5449,8 @@ export class UiController {
     }
 
     if (this.hudTurnChipEl !== null) {
-      this.hudTurnChipEl.className = `px-chip sucs-turn-chip ${turnClass}`;
+      const thinkingClass = this.aiThinking && this.state.turn === 'ENEMY' ? ' is-thinking' : '';
+      this.hudTurnChipEl.className = `px-chip sucs-turn-chip ${turnClass}${thinkingClass}`;
       this.hudTurnChipEl.textContent = turnText;
     }
 
@@ -4749,9 +5485,13 @@ export class UiController {
 
   private refreshPostBattleCta(): void {
     if (this.postBattleCtaEl === null) return;
+    const wasVisible = this.postBattleCtaEl.style.display !== 'none';
     if (this.screen === 'SANDBOX' || this.state.winner === null) {
       this.postBattleCtaEl.style.display = 'none';
       this.postBattleCtaEl.innerHTML = '';
+      if (wasVisible && this.isPortraitStageViewport() && typeof window !== 'undefined') {
+        window.requestAnimationFrame(() => this.syncCanvasSize());
+      }
       return;
     }
 
@@ -4791,6 +5531,9 @@ export class UiController {
         this.state.winner === 'PLAYER' ? 'is-gold' : 'is-primary',
       );
       this.postBattleCtaEl.append(text, btn);
+      if (!wasVisible && this.isPortraitStageViewport() && typeof window !== 'undefined') {
+        window.requestAnimationFrame(() => this.syncCanvasSize());
+      }
       return;
     }
 
@@ -4824,6 +5567,9 @@ export class UiController {
       isWin ? 'is-gold' : 'is-danger',
     );
     this.postBattleCtaEl.append(text, btn);
+    if (!wasVisible && this.isPortraitStageViewport() && typeof window !== 'undefined') {
+      window.requestAnimationFrame(() => this.syncCanvasSize());
+    }
   }
 
   private refreshCampaignHud(): void {
@@ -4933,6 +5679,15 @@ export class UiController {
       ? `<span>${room.name}</span><span class="tfc-badge">GİZLİ BOSS</span>`
       : `<span>${room.name}</span><span class="tfc-badge">${run.roomIndex + 1} / ${rooms.length}</span>`;
 
+    const mapStrip = this.buildCampaignProgressStrip(
+      act as 1 | 2 | 3,
+      run.roomIndex,
+      isSecretCore,
+      run.roster,
+      run.lostUnits.length,
+      false,
+    );
+
     const sub = document.createElement('div');
     sub.className = 'tfc-status-banner';
     sub.textContent = room.subtitle;
@@ -4944,7 +5699,7 @@ export class UiController {
       `<div class="tfc-field-row"><label>Hayatta Kalan Birim</label><strong>${alivePlayer} / ${run.roster.length}</strong></div>` +
       `<div class="tfc-field-row"><label>Seed</label><span class="tfc-hash-code">${run.seed}</span></div>`;
 
-    this.campaignHudEl.append(title, sub, infoBlock);
+    this.campaignHudEl.append(title, mapStrip, sub, infoBlock);
 
     if (room.isBoss && this.state.bossCooldown > 0) {
       const bossAlert = document.createElement('div');
@@ -5028,7 +5783,28 @@ export class UiController {
     if (this.undoBtnEl !== null) {
       this.undoBtnEl.disabled = this.undoStack.length === 0;
     }
+    if (this.campaignUndoBtnEl !== null) {
+      this.campaignUndoBtnEl.textContent = `Geri Al (${this.campaignRoomUndoLeft})`;
+      const canUndo =
+        this.campaignRoomUndoLeft > 0 &&
+        this.campaignUndoEntry !== null &&
+        this.state.winner !== 'PLAYER' &&
+        !this.aiThinking;
+      this.campaignUndoBtnEl.disabled = !canUndo;
+      this.campaignUndoBtnEl.title =
+        this.campaignRoomUndoLeft <= 0
+          ? 'Bu odadaki 1× geri alma hakkı kullanıldı'
+          : this.campaignUndoBlockReason ||
+            'Son hamleyi 1 kez geri al [Z] (yeni düşman keşfedilmediyse)';
+    }
     const waitingNext = this.isHotseatWaitingNext();
+    const inputLocked =
+      this.state.winner !== null ||
+      waitingNext ||
+      (this.isEnemyAiControlled() && this.state.turn === 'ENEMY');
+    if (this.nextPieceBtnEl !== null) {
+      this.nextPieceBtnEl.disabled = inputLocked;
+    }
     if (this.nextPlayerBtnEl !== null) {
       this.nextPlayerBtnEl.disabled = !waitingNext;
       this.nextPlayerBtnEl.classList.toggle('is-gold', waitingNext);
@@ -5041,10 +5817,89 @@ export class UiController {
       }
     }
     if (this.passBtnEl !== null) {
-      this.passBtnEl.disabled =
-        this.state.winner !== null ||
-        waitingNext ||
-        (this.isEnemyAiControlled() && this.state.turn === 'ENEMY');
+      this.passBtnEl.disabled = inputLocked;
+    }
+    this.refreshContextBar();
+  }
+
+  private refreshContextBar(): void {
+    const bar = this.contextHintBarEl;
+    if (bar === null) return;
+
+    const wasVisible = bar.style.display !== 'none';
+    bar.innerHTML = '';
+
+    if (this.pendingAction !== null) {
+      const pa = this.pendingAction;
+      bar.style.display = 'flex';
+      bar.className = `sucs-context-bar px-frame is-confirm is-${pa.severity}`;
+
+      const textEl = document.createElement('span');
+      textEl.className = 'sucs-context-text';
+      textEl.textContent = pa.summaryText;
+
+      const actionsEl = document.createElement('div');
+      actionsEl.className = 'sucs-confirm-actions';
+      const okBtn = this.createButton(
+        '✓ Onayla',
+        () => this.confirmActivePendingAction(),
+        pa.severity === 'danger' ? 'is-danger' : 'is-gold',
+      );
+      const cancelBtn = this.createButton('✕ İptal', () => {
+        this.pendingAction = null;
+        this.refreshContextBar();
+      });
+      actionsEl.append(okBtn, cancelBtn);
+      bar.append(textEl, actionsEl);
+    } else if (this.hoverConsequence !== null) {
+      const hc = this.hoverConsequence;
+      bar.style.display = 'flex';
+      bar.className = `sucs-context-bar px-frame is-${hc.severity}`;
+      const textEl = document.createElement('span');
+      textEl.className = 'sucs-context-text';
+      textEl.textContent = hc.summaryText;
+      bar.appendChild(textEl);
+    } else if (this.enemyInspection !== null) {
+      const ei = this.enemyInspection;
+      bar.style.display = 'flex';
+      bar.className = 'sucs-context-bar px-frame is-warn';
+      const textEl = document.createElement('span');
+      textEl.className = 'sucs-context-text';
+      textEl.textContent = `DÜŞMAN MENZİLİ: ${ei.attackCoords.length} saldırı karesi · Görüş ${ei.visionRadius}`;
+      const closeBtn = this.createButton('✕', () => {
+        this.enemyInspection = null;
+        this.refreshContextBar();
+      });
+      bar.append(textEl, closeBtn);
+    } else if (this.trapInspection !== null) {
+      const ti = this.trapInspection;
+      bar.style.display = 'flex';
+      bar.className = 'sucs-context-bar px-frame is-tactical';
+      const textEl = document.createElement('span');
+      textEl.className = 'sucs-context-text';
+      textEl.textContent =
+        ti.gasChainTiles.length > 0
+          ? `TUZAK HATTI: ${ti.arrowPaths.length} ok hattı → ${ti.gasChainTiles.length} Miasma karesini patlatır!`
+          : `TUZAK HATTI: ${ti.arrowPaths.length} duvar oku ateşleme çizgisi`;
+      bar.appendChild(textEl);
+    } else if (
+      this.activeAbility !== null ||
+      this.state.bonusMovePieceId !== null ||
+      this.aiThinking
+    ) {
+      bar.style.display = 'flex';
+      bar.className = 'sucs-context-bar px-frame is-tactical';
+      const textEl = document.createElement('span');
+      textEl.className = 'sucs-context-text';
+      textEl.textContent = this.statusMessage;
+      bar.appendChild(textEl);
+    } else {
+      bar.style.display = 'none';
+    }
+
+    const nowVisible = bar.style.display !== 'none';
+    if (wasVisible !== nowVisible && this.isPortraitStageViewport() && typeof window !== 'undefined') {
+      window.requestAnimationFrame(() => this.syncCanvasSize());
     }
   }
 
@@ -5083,16 +5938,40 @@ export class UiController {
     if (this.inspectorBodyEl === null) return;
     this.inspectorBodyEl.innerHTML = '';
 
+    const wasCompactVisible =
+      this.inspectCompactEl !== null && this.inspectCompactEl.style.display !== 'none';
     const activeCoord = this.inspectedCoord ?? this.hoveredCoord;
+    const hudBlEl = this.inspectCompactEl?.parentElement ?? this.inspectCardEl?.parentElement ?? null;
     if (activeCoord === null) {
+      this.inspectExpanded = false;
+      this.stageEl?.classList.remove('is-inspect-expanded');
+      if (hudBlEl !== null) {
+        hudBlEl.style.display = 'none';
+      }
+      if (this.inspectCompactEl !== null) {
+        this.inspectCompactEl.style.display = 'none';
+        this.inspectCompactEl.innerHTML = '';
+      }
       if (this.inspectCardEl !== null) {
         this.inspectCardEl.style.display = 'none';
+        this.inspectCardEl.classList.remove('is-expanded');
+      }
+      if (wasCompactVisible && this.isPortraitStageViewport() && typeof window !== 'undefined') {
+        window.requestAnimationFrame(() => this.syncCanvasSize());
       }
       return;
     }
+    if (hudBlEl !== null) {
+      hudBlEl.style.display = 'flex';
+    }
+    if (this.inspectCompactEl !== null) {
+      this.inspectCompactEl.style.display = 'flex';
+    }
     if (this.inspectCardEl !== null) {
       this.inspectCardEl.style.display = 'flex';
+      this.inspectCardEl.classList.toggle('is-expanded', this.inspectExpanded);
     }
+    this.stageEl?.classList.toggle('is-inspect-expanded', this.inspectExpanded);
 
     const visible = this.getCurrentVisibleState();
     const coord = activeCoord;
@@ -5128,7 +6007,11 @@ export class UiController {
       closeBtn.title = 'İncelemeyi Kapat [Esc]';
       closeBtn.setAttribute('aria-label', 'İncelemeyi Kapat');
       closeBtn.addEventListener('click', () => {
-        this.inspectedCoord = null;
+        if (this.inspectExpanded) {
+          this.inspectExpanded = false;
+        } else {
+          this.inspectedCoord = null;
+        }
         this.refreshInspector();
       });
       rightMeta.appendChild(closeBtn);
@@ -5326,6 +6209,142 @@ export class UiController {
 
       this.inspectorBodyEl.appendChild(pieceBlock);
     }
+
+    this.renderInspectCompactSummary({
+      coordText,
+      visLabel,
+      tile,
+      tileExtraNotes,
+      silhouettePresent: silhouette !== undefined,
+      spawnTurns: spawn?.turnsRemaining ?? null,
+      piece,
+    });
+
+    if (!wasCompactVisible && this.isPortraitStageViewport() && typeof window !== 'undefined') {
+      window.requestAnimationFrame(() => this.syncCanvasSize());
+    }
+  }
+
+  private renderInspectCompactSummary(opts: {
+    coordText: string;
+    visLabel: string;
+    tile: TileState | null;
+    tileExtraNotes: readonly string[];
+    silhouettePresent: boolean;
+    spawnTurns: number | null;
+    piece: Piece | undefined;
+  }): void {
+    if (this.inspectCompactEl === null) return;
+    this.inspectCompactEl.innerHTML = '';
+
+    const { coordText, visLabel, tile, tileExtraNotes, silhouettePresent, spawnTurns, piece } = opts;
+
+    const iconSlot = document.createElement('div');
+    iconSlot.className = 'sucs-compact-icon';
+    if (piece !== undefined) {
+      const iconCanvas = createPieceIconCanvas(
+        piece.type,
+        piece.side,
+        28,
+        this.getActiveRenderTheme(),
+        piece.isBoss === true,
+      );
+      if (iconCanvas !== null) {
+        iconSlot.appendChild(iconCanvas);
+      }
+    } else if (silhouettePresent) {
+      iconSlot.innerHTML = renderPixelIconSvg('threat', 16);
+      iconSlot.classList.add('is-alert');
+    } else {
+      iconSlot.innerHTML = renderPixelIconSvg(tile?.trap !== undefined ? 'alert' : 'flag', 16);
+    }
+
+    const meta = document.createElement('div');
+    meta.className = 'sucs-compact-meta';
+
+    const titleLine = document.createElement('div');
+    titleLine.className = 'sucs-compact-title';
+    if (piece !== undefined) {
+      const ownerShort =
+        this.activeBattleKind === 'LOCAL_2P'
+          ? piece.side === 'PLAYER'
+            ? '1P'
+            : '2P'
+          : piece.side === 'PLAYER'
+            ? 'Oyuncu'
+            : 'Düşman';
+      titleLine.textContent = `${coordText} · ${ownerShort} ${PIECE_NAMES[piece.type]}${piece.isBoss ? ' (BOSS)' : ''}`;
+      titleLine.style.color = piece.side === 'PLAYER' ? '#38bdf8' : '#f87171';
+    } else if (silhouettePresent) {
+      titleLine.textContent = `${coordText} · ? Düşman Silüeti`;
+      titleLine.style.color = '#fca5a5';
+    } else {
+      titleLine.textContent =
+        tile === null ? `${coordText} · Bilinmeyen` : `${coordText} · ${TILE_INFO[tile.type].name}`;
+    }
+
+    const subLine = document.createElement('div');
+    subLine.className = 'sucs-compact-sub';
+    const subParts: string[] = [];
+    if (piece !== undefined) {
+      const comp = piece.composure ?? 3;
+      subParts.push(`Day. ${comp}/3`);
+      if (piece.shieldActive) subParts.push('Kalkan');
+      if (piece.frozenTurns > 0) subParts.push(`Donmuş (${piece.frozenTurns}t)`);
+      if ((piece.silencedTurns ?? 0) > 0 && piece.type !== 'CHIMERA') subParts.push('Susturuldu');
+      if (piece.traits.length > 0) {
+        subParts.push(piece.traits.map((t) => TRAIT_INFO[t].name).join(', '));
+      }
+      if (tile !== null && tile.type !== 'PLAIN') {
+        subParts.push(TILE_INFO[tile.type].name);
+      }
+    } else if (spawnTurns !== null) {
+      subParts.push(`Nekromanser İşareti (${spawnTurns} tur)`);
+    } else if (tileExtraNotes.length > 0) {
+      subParts.push(tileExtraNotes[0]!);
+    } else if (tile !== null) {
+      subParts.push(`${visLabel} · ${TILE_INFO[tile.type].desc}`);
+    } else {
+      subParts.push('Görüş menzili dışında');
+    }
+    subLine.textContent = subParts.join(' · ');
+
+    meta.append(titleLine, subLine);
+
+    const actions = document.createElement('div');
+    actions.className = 'sucs-compact-actions';
+
+    const detailBtn = document.createElement('button');
+    detailBtn.type = 'button';
+    detailBtn.className = 'tfc-btn sucs-compact-detail-btn' + (this.inspectExpanded ? ' is-active' : '');
+    detailBtn.textContent = this.inspectExpanded ? 'Gizle ▾' : 'Detay ▴';
+    detailBtn.addEventListener('click', () => {
+      this.sfx.play('menuClick');
+      this.inspectExpanded = !this.inspectExpanded;
+      if (this.inspectCardEl !== null) {
+        this.inspectCardEl.classList.toggle('is-expanded', this.inspectExpanded);
+      }
+      this.stageEl?.classList.toggle('is-inspect-expanded', this.inspectExpanded);
+      detailBtn.classList.toggle('is-active', this.inspectExpanded);
+      detailBtn.textContent = this.inspectExpanded ? 'Gizle ▾' : 'Detay ▴';
+    });
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'sucs-inspect-close';
+    closeBtn.innerHTML = renderPixelIconSvg('close', 12);
+    closeBtn.title = 'İncelemeyi Kapat';
+    closeBtn.setAttribute('aria-label', 'İncelemeyi Kapat');
+    closeBtn.addEventListener('click', () => {
+      this.sfx.play('menuClick');
+      this.inspectedCoord = null;
+      this.hoveredCoord = null;
+      this.inspectExpanded = false;
+      this.refreshInspector();
+    });
+
+    actions.append(detailBtn, closeBtn);
+    this.inspectCompactEl.append(iconSlot, meta, actions);
   }
 
   private refreshEventLog(): void {

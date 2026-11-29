@@ -213,4 +213,34 @@ describe('FAZ UI-7 — FullscreenController, HudNotificationCenter, PixelIcons &
     expect(retinaMid.tileSize).toBe(80);
     expect((retinaMid.tileSize * retinaMid.dpr) % 32).toBe(0);
   });
+
+  it('unlocks crisp 4px compact sub-steps on narrow portrait phone viewports without altering desktop defaults', () => {
+    const phone390 = computeBoardLayout(390, 600, 8, 8, 3, {
+      top: 2,
+      bottom: 2,
+      left: 2,
+      right: 2,
+      compactSubSteps: true,
+    });
+    expect(phone390.labelMargin).toBe(16);
+    expect(phone390.tileSize).toBe(44); // 8x44 = 352px board (44px touch target)
+
+    const boss390 = computeBoardLayout(390, 600, 9, 9, 3, {
+      top: 2,
+      bottom: 2,
+      left: 2,
+      right: 2,
+      compactSubSteps: true,
+    });
+    expect(boss390.tileSize).toBe(40); // 9x40 = 360px board
+
+    const phone360 = computeBoardLayout(360, 480, 8, 8, 2, {
+      top: 2,
+      bottom: 2,
+      left: 2,
+      right: 2,
+      compactSubSteps: true,
+    });
+    expect(phone360.tileSize).toBe(40); // 8x40 = 320px board
+  });
 });

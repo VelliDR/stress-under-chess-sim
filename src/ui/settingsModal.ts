@@ -19,6 +19,8 @@ export interface SettingsModalOptions {
     animationSpeed: 1 | 2;
     showIntentArrows: boolean;
     showLethalWarnings: boolean;
+    confirmAllMoves?: boolean;
+    hapticsEnabled?: boolean;
     soundEnabled: boolean;
     soundVolume: number;
   }) => void;
@@ -50,6 +52,8 @@ export class SettingsModal {
     let curSpeed: 1 | 2 = this.opts.settings.animationSpeed;
     let curIntent = this.opts.settings.showIntentArrows;
     let curLethal = this.opts.prefs.showLethalWarnings;
+    let curConfirmAll = this.opts.prefs.confirmAllMoves === true;
+    let curHaptics = this.opts.prefs.hapticsEnabled !== false;
     let curSound = this.opts.settings.soundEnabled;
     let curVol = this.opts.settings.soundVolume;
     let resetArmed = false;
@@ -63,6 +67,8 @@ export class SettingsModal {
         animationSpeed: curSpeed,
         showIntentArrows: curIntent,
         showLethalWarnings: curLethal,
+        confirmAllMoves: curConfirmAll,
+        hapticsEnabled: curHaptics,
         soundEnabled: curSound,
         soundVolume: curVol,
       });
@@ -85,7 +91,7 @@ export class SettingsModal {
       '<p>Anında geçerli ayarlar (maç verisi korunur). Çift tonlu anlatıyı canlı test et.</p>';
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
-    closeBtn.className = 'tfc-btn';
+    closeBtn.className = 'tfc-btn sucs-modal-close';
     closeBtn.textContent = '✕ Kapat [Esc]';
     closeBtn.addEventListener('click', () => {
       this.opts.onPlayClickSfx();
@@ -270,7 +276,35 @@ export class SettingsModal {
     lethalSpan.textContent = 'Ölümcül Hamle Kafatası Uyarıları';
     lethalRow.append(lethalCheck, lethalSpan);
 
-    block2.append(spdRow, intentRow, lethalRow);
+    const confirmRow = document.createElement('label');
+    confirmRow.className = 'tfc-checkbox-row';
+    const confirmCheck = document.createElement('input');
+    confirmCheck.type = 'checkbox';
+    confirmCheck.checked = curConfirmAll;
+    confirmCheck.addEventListener('change', () => {
+      this.opts.onPlayClickSfx();
+      curConfirmAll = confirmCheck.checked;
+      pushState();
+    });
+    const confirmSpan = document.createElement('span');
+    confirmSpan.textContent = 'Tüm Hamlelerde 2 Tık Onayı (Yanlış dokunma koruması)';
+    confirmRow.append(confirmCheck, confirmSpan);
+
+    const hapticRow = document.createElement('label');
+    hapticRow.className = 'tfc-checkbox-row';
+    const hapticCheck = document.createElement('input');
+    hapticCheck.type = 'checkbox';
+    hapticCheck.checked = curHaptics;
+    hapticCheck.addEventListener('change', () => {
+      this.opts.onPlayClickSfx();
+      curHaptics = hapticCheck.checked;
+      pushState();
+    });
+    const hapticSpan = document.createElement('span');
+    hapticSpan.textContent = 'Dokunsal Titreşim (Mobil haptik geri bildirim)';
+    hapticRow.append(hapticCheck, hapticSpan);
+
+    block2.append(spdRow, intentRow, lethalRow, confirmRow, hapticRow);
 
     // =========================================================================
     // BLOK 3 — Ses & Veri (SFX kaydırıcı bırakınca test tıkı + JSON + Sıfırla)
